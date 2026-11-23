@@ -1,0 +1,76 @@
+name: Construiește SkiFoto
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Ia codul
+        uses: actions/checkout@v4
+
+      - name: Instalează Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalează pachetele
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Descarcă modelul AI
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force models | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx" -OutFile "models/isnet-general-use.onnx"
+          if ((Get-Item "models/isnet-general-use.onnx").Length -lt 100MB) { throw "Modelul AI nu s-a descărcat complet" }
+
+      - name: Scrie versiunea
+        id: v
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.release.tag_name }}"
+          if (-not $tag) { $tag = "v0.0.0" }
+          $ver = $tag.TrimStart('v', 'V')
+          "VERSIUNE = `"$ver`"`nREPO = `"${{ github.repository }}`"" | Out-File -Encoding utf8 build_info.py
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Construiește programul
+        run: pyinstaller SkiFoto.spec --noconfirm
+
+      - name: Test rapid
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/SkiFoto/SkiFoto.exe")) { throw "Lipsește SkiFoto.exe" }
+          if (-not (Test-Path "dist/SkiFoto/_internal/models/isnet-general-use.onnx")) { throw "Lipsește modelul AI din program" }
+          $p = Start-Process -FilePath "dist/SkiFoto/SkiFoto.exe" -ArgumentList "--autotest", "$PWD/autotest.txt" -Wait -PassThru
+          Get-Content autotest.txt
+          if ($p.ExitCode -ne 0) { throw "Autotestul a eșuat" }
+
+      - name: Construiește instalarea
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DVersiune=${{ steps.v.outputs.ver }}" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup a eșuat" }
+
+      - name: Atașează installerul la Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Output/SkiFoto_Setup.exe
+
+      - name: Păstrează installerul
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkiFoto_Setup
+          path: Output/SkiFoto_Setup.exe
+          retention-days: 14
