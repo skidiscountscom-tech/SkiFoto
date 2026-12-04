@@ -1,3 +1,6 @@
+# Construieste SkiFoto_Setup.exe (Windows) si SkiFoto.dmg (macOS Intel) pe calculatoarele GitHub.
+# Porneste singur cand publici un Release (ex. v2.2.0) si ataseaza ambele fisiere la el.
+# Se poate porni si manual din tab-ul Actions -> "Construiește SkiFoto" -> Run workflow (pentru test).
 name: Construiește SkiFoto
 
 on:
@@ -45,7 +48,7 @@ jobs:
       - name: Construiește programul
         run: pyinstaller SkiFoto.spec --noconfirm
 
-      - name: Test rapid
+      - name: Test rapid (programul pornește motorul)
         shell: pwsh
         run: |
           if (-not (Test-Path "dist/SkiFoto/SkiFoto.exe")) { throw "Lipsește SkiFoto.exe" }
@@ -68,9 +71,70 @@ jobs:
         with:
           files: Output/SkiFoto_Setup.exe
 
-      - name: Păstrează installerul
+      - name: Păstrează installerul (și pentru rulările manuale)
         uses: actions/upload-artifact@v4
         with:
           name: SkiFoto_Setup
           path: Output/SkiFoto_Setup.exe
+          retention-days: 14
+
+  mac:
+    runs-on: macos-15-intel
+    steps:
+      - name: Ia codul
+        uses: actions/checkout@v4
+
+      - name: Instalează Python de la python.org (merge și pe macOS Monterey)
+        run: |
+          curl -sSL -o py.pkg https://www.python.org/ftp/python/3.12.8/python-3.12.8-macos11.pkg
+          sudo installer -pkg py.pkg -target /
+          PY=/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12
+          $PY -m venv venv
+          venv/bin/python -c "import tkinter; print('Tk', tkinter.TkVersion)"
+
+      - name: Instalează pachetele
+        run: |
+          venv/bin/python -m pip install --upgrade pip
+          venv/bin/pip install -r requirements-mac.txt pyinstaller==6.11.1
+
+      - name: Descarcă modelul AI și pregătește iconița
+        run: |
+          mkdir -p models
+          curl -sSL -o models/isnet-general-use.onnx https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx
+          test $(stat -f%z models/isnet-general-use.onnx) -gt 100000000 || (echo "Modelul AI nu s-a descărcat complet"; exit 1)
+          venv/bin/python -c "from PIL import Image; Image.open('skifoto.ico').save('skifoto.icns')"
+
+      - name: Scrie versiunea
+        id: v
+        run: |
+          TAG="${{ github.event.release.tag_name }}"; [ -z "$TAG" ] && TAG="v0.0.0"
+          VER="${TAG#v}"; VER="${VER#V}"
+          printf 'VERSIUNE = "%s"\nREPO = "%s"\n' "$VER" "${{ github.repository }}" > build_info.py
+          echo "ver=$VER" >> $GITHUB_OUTPUT
+
+      - name: Construiește SkiFoto.app
+        run: venv/bin/pyinstaller SkiFoto.spec --noconfirm
+
+      - name: Test rapid (programul pornește motorul)
+        run: |
+          test -d dist/SkiFoto.app || (echo "Lipsește SkiFoto.app"; exit 1)
+          dist/SkiFoto.app/Contents/MacOS/SkiFoto --autotest "$PWD/autotest.txt"; COD=$?
+          cat autotest.txt; exit $COD
+
+      - name: Construiește SkiFoto.dmg
+        run: |
+          mkdir -p dmg && cp -R dist/SkiFoto.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname "SkiFoto" -srcfolder dmg -ov -format UDZO SkiFoto.dmg
+
+      - name: Atașează SkiFoto.dmg la Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SkiFoto.dmg
+
+      - name: Păstrează SkiFoto.dmg (și pentru rulările manuale)
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkiFoto_mac
+          path: SkiFoto.dmg
           retention-days: 14
