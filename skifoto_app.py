@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-SkiFoto 2.0 - fereastra programului
-Porneste cu dublu-click pe SkiFoto.exe (sau: python skifoto_app.py)
+SkiFoto 2.2 - fereastra programului (Windows si macOS)
+Porneste cu dublu-click pe SkiFoto.exe / SkiFoto.app (sau: python skifoto_app.py)
 """
 import os, sys, re, json, time, queue, threading, tempfile, subprocess, traceback, logging, urllib.request
 import tkinter as tk
@@ -27,7 +27,8 @@ REPO = getattr(build_info, "REPO", None) or ""
 BLEU_INCHIS = "#1A237E"; BLEU = "#1565C0"; TEXT = "#0D47A1"
 RAND1 = "#E3F2FD"; RAND2 = "#BBDEFB"; FUNDAL = "#F5F8FC"
 VERDE = "#2E7D32"; PORTOCALIU = "#EF6C00"; ROSU = "#C62828"; GRI = "#607D8B"
-FONT = "Segoe UI" if os.name == "nt" else "DejaVu Sans"
+MAC = sys.platform == "darwin"
+FONT = "Segoe UI" if os.name == "nt" else ("Helvetica Neue" if MAC else "DejaVu Sans")
 
 logging.basicConfig(filename=os.path.join(M.folder_date(), "skifoto.log"), level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
@@ -52,9 +53,10 @@ def miniatura(cale, lat):
 # ============================================================ PROCESARE IN FUNDAL
 class Procesare(threading.Thread):
     """Lucreaza in fundal ca fereastra sa nu se blocheze. Trimite mesaje prin coada."""
-    def __init__(self, lucrari, catalog, iesire, coada):
+    def __init__(self, lucrari, catalog, iesire, coada, sinc=None):
         super().__init__(daemon=True)
         self.lucrari = lucrari; self.catalog = catalog; self.iesire = iesire; self.q = coada
+        self.sinc = sinc            # (grupuri, gresite, folder_poze) pentru copia completa in PROCESAT
         self.pauza = threading.Event(); self.pauza.set(); self.oprit = False
 
     def run(self):
@@ -72,24 +74,35 @@ class Procesare(threading.Thread):
             if self.oprit: break
             self.q.put(("start", sku, i, n))
             t = time.time()
-            folder = (M.dest_verificare if M.CFG["verificare_inainte"] else M.dest_final)(self.iesire, grup["rel"], sku)
+            folder = M.dest_verificare(self.iesire, grup["rel"], sku); aprobat = False
             try:
                 r = M.proceseaza_produs(sku, grup, self.catalog, optiuni)
-                fis = M.salveaza_produs(r, folder, sku) if r["ok"] else []
-                if optiuni:
+                fis = M.salveaza_produs(r, folder, sku, [grup["poze"][k] for k in sorted(grup["poze"])]) if r["ok"] else []
+                if optiuni and r["ok"]:
                     with open(os.path.join(folder, "_info.json"), encoding="utf-8") as f: inf = json.load(f)
                     inf["optiuni"] = optiuni
                     with open(os.path.join(folder, "_info.json"), "w", encoding="utf-8") as f: json.dump(inf, f, ensure_ascii=False)
                 thumbs = [miniatura(os.path.join(folder, x), 150) for x in fis[:4]]
+                if r["ok"] and not optiuni and not M.trebuie_aprobat(r):
+                    folder = M.aproba(self.iesire, grup["rel"], sku); aprobat = True
+                if not r["ok"] and M.CFG.get("copie_completa", True):
+                    M.copiaza_original(self.iesire, sku, grup, "eroare")
                 rez = dict(sku=sku, cat=r["cat"], rel=grup["rel"], ok=r["ok"], note=r["note"], fisiere=fis,
-                           folder=folder, secunde=time.time() - t)
+                           folder=folder, secunde=time.time() - t, aprobat=aprobat)
             except Exception as e:
                 log.error("Eroare la %s:\n%s", sku, traceback.format_exc())
                 thumbs = []
                 rez = dict(sku=sku, cat=M.categorie(sku), rel=grup["rel"], ok=False, note=[f"Eroare: {e}"],
-                           fisiere=[], folder=None, secunde=time.time() - t)
+                           fisiere=[], folder=None, secunde=time.time() - t, aprobat=False)
             rezultate.append(rez)
             self.q.put(("gata", rez, thumbs, i, n))
+        try:
+            if self.sinc and not self.oprit:
+                self.q.put(("info", "Copiez în PROCESAT produsele sărite (stoc 0, bețe, căști…)…"))
+                M.sincronizeaza_copii(self.iesire, *self.sinc)
+            M.scrie_lista_site(self.iesire)
+        except Exception:
+            log.error(traceback.format_exc())
         raport = M.scrie_raport(rezultate, self.iesire) if rezultate else None
         self.q.put(("final", rezultate, raport, time.time() - t0, self.oprit))
 
@@ -113,7 +126,32 @@ class Derulant(tk.Frame):
         self.cv.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
     def sus(self): self.cv.yview_moveto(0)
 
+class ButonMac(tk.Label):
+    """Pe macOS tk.Button ignora culoarea de fundal; butonul colorat e facut dintr-o eticheta."""
+    def __init__(self, parinte, text, cmd, bg, fg, mare, **kw):
+        kw.pop("activebackground", None); kw.pop("activeforeground", None)
+        super().__init__(parinte, text=text, bg=bg, fg=fg, cursor="hand2", font=(FONT, 12 if mare else 11, "bold"),
+                         padx=14, pady=9 if mare else 6, anchor="w" if mare else "center", **kw)
+        self._cmd = cmd; self._bg = bg; self._fg = fg; self._stare = "normal"
+        self.bind("<Button-1>", self._apasat)
+        self.bind("<Enter>", lambda e: self._stare == "normal" and super(ButonMac, self).configure(bg=BLEU_INCHIS))
+        self.bind("<Leave>", lambda e: super(ButonMac, self).configure(bg=self._bg if self._stare == "normal" else "#B0BEC5"))
+    def _apasat(self, e):
+        if self._stare == "normal" and self._cmd: self.after(1, self._cmd)
+    def configure(self, cnf=None, **kw):
+        if "command" in kw: self._cmd = kw.pop("command")
+        if "bg" in kw: self._bg = kw["bg"]
+        if "state" in kw:
+            self._stare = kw.pop("state")
+            kw["bg"] = self._bg if self._stare == "normal" else "#B0BEC5"
+            kw["fg"] = self._fg if self._stare == "normal" else "#ECEFF1"
+        return super().configure(cnf, **kw)
+    config = configure
+    def invoke(self):
+        if self._stare == "normal" and self._cmd: self._cmd()
+
 def buton(parinte, text, cmd, bg=BLEU, fg="white", mare=False, **kw):
+    if MAC: return ButonMac(parinte, text, cmd, bg, fg, mare, **kw)
     b = tk.Button(parinte, text=text, command=cmd, bg=bg, fg=fg, activebackground=BLEU_INCHIS, activeforeground="white",
                   relief="flat", bd=0, cursor="hand2", font=(FONT, 11 if mare else 10, "bold"),
                   padx=14, pady=9 if mare else 6, anchor="w" if mare else "center", **kw)
@@ -192,13 +230,16 @@ class App:
         b("alege", "☑   Alege produse", lambda: self.arata("alege"))
         b("aproba", "🖼   De aprobat", lambda: self.arata("aproba"))
         b("verifica", "🔍   Verificare", lambda: self.arata("verifica"))
-        tk.Label(meniu, text="DATE", font=(FONT, 9, "bold"), fg=GRI, bg="white").pack(anchor="w", padx=16, pady=(16, 2))
+        b("fara", "📷   Produse fără poze", lambda: self.arata("fara"))
+        tk.Label(meniu, text="REZULTATE ȘI DATE", font=(FONT, 9, "bold"), fg=GRI, bg="white").pack(anchor="w", padx=16, pady=(16, 2))
+        b("site", "🌐   Pentru site", self.pentru_site)
+        b("rezultate", "📁   Folderul PROCESAT", self.deschide_rezultate)
         b("catalog", "📥   Încarcă catalog", self.incarca_catalog)
-        b("raport", "📄   Ultimul raport", self.deschide_raport)
-        b("rezultate", "📁   Folderul cu rezultate", self.deschide_rezultate)
         b("setari", "⚙   Setări", self.setari)
+        ajutor = tk.Label(meniu, text="🆘  Raportează o problemă", font=(FONT, 10, "underline"), fg=ROSU, bg="white", cursor="hand2")
+        ajutor.pack(side="bottom", anchor="w", padx=16, pady=(0, 14)); ajutor.bind("<Button-1>", lambda e: self.raporteaza_problema())
         self.lbl_catalog = tk.Label(meniu, text="", font=(FONT, 9), fg=GRI, bg="white", justify="left", wraplength=240)
-        self.lbl_catalog.pack(side="bottom", anchor="w", padx=16, pady=14)
+        self.lbl_catalog.pack(side="bottom", anchor="w", padx=16, pady=(14, 6))
         # bara de jos
         self.bara = tk.Label(self.root, text="", anchor="w", bg=RAND1, fg=TEXT, font=(FONT, 9), padx=12, pady=4)
         self.bara.pack(fill="x", side="bottom")
@@ -229,13 +270,52 @@ class App:
         except Exception:
             n = 0
         self.butoane["aproba"].configure(text=f"🖼   De aprobat ({n})" if n else "🖼   De aprobat")
+        try:
+            ns = len(M.produse_pentru_site(self.iesire)) if self.iesire else 0
+        except Exception:
+            ns = 0
+        self.butoane["site"].configure(text=f"🌐   Pentru site ({ns})" if ns else "🌐   Pentru site")
 
     @property
     def iesire(self): return M.folder_rezultate(self.cfg)
 
     def _eroare_tk(self, exc, val, tb):
         log.error("Eroare fereastra:\n%s", "".join(traceback.format_exception(exc, val, tb)))
-        messagebox.showerror("SkiFoto", f"A apărut o eroare:\n{val}\n\nDetalii în:\n{os.path.join(M.folder_date(), 'skifoto.log')}")
+        self.eroare(f"A apărut o eroare în program:\n{val}")
+
+    def eroare(self, text):
+        """Mesaj de eroare pe înțeles + butonul care trimite detaliile."""
+        d = DialogIntrebare(self.root, "Ceva nu a mers", text + "\n\nApasă „Raportează problema” și trimite detaliile pe WhatsApp sau e-mail.",
+                            [("🆘  Raportează problema", "raport"), ("Închide", None)])
+        if d.raspuns == "raport": self.raporteaza_problema()
+
+    def raporteaza_problema(self):
+        """Adună detaliile (versiune, sistem, setări, ultimele rânduri din jurnal), le copiază și le salvează într-un fișier."""
+        import platform
+        cale_log = os.path.join(M.folder_date(), "skifoto.log")
+        try:
+            with open(cale_log, encoding="utf-8", errors="replace") as f: jurnal = f.readlines()[-250:]
+        except Exception:
+            jurnal = ["(jurnal gol)\n"]
+        cfg = {k: v for k, v in self.cfg.items() if k != "prefixe"}
+        text = (f"RAPORT PROBLEMĂ SkiFoto {VERSIUNE}\n{time.strftime('%d.%m.%Y %H:%M')}\n"
+                f"Sistem: {platform.platform()} · Python {platform.python_version()} · HEIC: {'da' if M.HEIC else 'nu'}\n"
+                f"Catalog: {M.info_catalog()}\nSetări: {json.dumps(cfg, ensure_ascii=False)}\n\n--- jurnal ---\n" + "".join(jurnal))
+        cale = os.path.join(M.folder_date(), f"SkiFoto_problema_{time.strftime('%Y-%m-%d_%H-%M')}.txt")
+        try:
+            with open(cale, "w", encoding="utf-8") as f: f.write(text)
+        except Exception:
+            cale = None
+        try:
+            self.root.clipboard_clear(); self.root.clipboard_append(text); self.root.update()
+        except Exception:
+            pass
+        tasta = "Cmd+V" if MAC else "Ctrl+V"
+        d = DialogIntrebare(self.root, "Detaliile sunt copiate",
+                            f"Am copiat detaliile problemei. Deschide WhatsApp sau e-mailul și apasă {tasta} ca să le lipești.\n\n"
+                            f"Le-am salvat și în fișierul:\n{cale or '(nu am putut salva fișierul)'}",
+                            [("📁  Arată fișierul", "f"), ("Gata", None)])
+        if d.raspuns == "f" and cale: deschide(os.path.dirname(cale))
 
     # ---------------------------------------------------------------- pagini
     def arata(self, nume, **kw):
@@ -255,8 +335,8 @@ class App:
     # ---- START
     def pagina_start(self):
         p = self.continut
-        titlu(p, "Bun venit!", "Pune pozele în folderul cu poze (pe categorii, cu numele SKU-ului) și apasă "
-              "„Procesează tot ce e nou”. Sau trage poze, foldere ori catalogul Excel direct în fereastră.").pack(anchor="w", fill="x")
+        titlu(p, "Bun venit!", "Pune pozele fiecărui produs într-un folder cu codul lui (ex. S99-156 sau 26SA194), cu orice nume, "
+              "apoi apasă „Procesează tot ce e nou”. Programul alege singur ce poză e pentru colaj.").pack(anchor="w", fill="x")
         cifre = tk.Frame(p, bg=FUNDAL); cifre.pack(fill="x", pady=18)
         self.cutii = {}
         for i, (k, t, col) in enumerate([("nou", "Produse noi", VERDE), ("de aprobat", "De aprobat", PORTOCALIU),
@@ -272,7 +352,9 @@ class App:
         tk.Label(zona, text="Trage aici poze, un folder cu poze sau catalogul (.xlsx / .csv)" if DND else
                  "Folosește butoanele din stânga", font=(FONT, 14, "bold"), fg=TEXT, bg=RAND1).pack()
         tk.Label(zona, text="Pozele trase aici se procesează imediat, chiar dacă au mai fost procesate.\n"
-                 f"Folder poze: {self.cfg.get('folder_poze') or '(nesetat)'}\nRezultate: {self.iesire or '(nesetat)'}",
+                 f"Folder poze: {self.cfg.get('folder_poze') or '(nesetat)'}\n"
+                 f"Rezultate: {os.path.join(self.iesire, M.FOLDER_SITE) if self.iesire else '(nesetat)'}  ·  "
+                 f"{M.FOLDER_SITE_FT}  ·  {M.FOLDER_SOCIAL}",
                  font=(FONT, 10), fg=GRI, bg=RAND1, justify="center").pack(pady=(8, 30))
         threading.Thread(target=self._numara, daemon=True).start()
 
@@ -283,7 +365,7 @@ class App:
                 self.q.put(("cifre", {"nou": "–", "de aprobat": "–", "procesat": "–", "probleme": "–"})); return
             n = {"nou": 0, "de aprobat": 0, "procesat": 0}
             for sku, g in grupuri.items():
-                if M.categorie(sku): n[M.stare_produs(self.iesire, g["rel"], sku)] += 1
+                if M.procesabil(sku): n[M.stare_produs(self.iesire, g["rel"], sku)] += 1
             v = M.verifica({k: g for k, g in grupuri.items() if M.stare_produs(self.iesire, g["rel"], k) == "nou"},
                            M.incarca_catalog(), gresite)
             n["probleme"] = len(v["nume_gresite"]) + len(v["lipsa_catalog"]) + len(v["date_suspecte"]) + len(v["poze_lipsa"])
@@ -345,7 +427,7 @@ class App:
         txt = self.f_text.get().strip().upper(); fc = self.f_cat.get(); fs = self.f_stare.get()
         for i, sku in enumerate(sorted(self.grupuri_alege, key=M.cheie_sku)):
             g = self.grupuri_alege[sku]; c = M.categorie(sku)
-            if c is None: continue
+            if c is None or not M.procesabil(sku): continue
             st = g["_stare"]
             if txt and txt not in sku and txt not in g["rel"].upper(): continue
             if fc != "Toate" and M.NUME_CATEGORII[c] != fc: continue
@@ -407,11 +489,12 @@ class App:
         v, g = rez; self._ver_grupuri = g; self._ver = v
         def add(tip, cine, ce, tag):
             nonlocal i; t.insert("", "end", values=(tip, cine, ce), tags=("r1" if i % 2 else "r2", tag)); i += 1
-        for f in v["nume_gresite"]: add("Nume greșit", os.path.basename(f), f"Redenumește ca SKU (ex. 26CA5.jpg, 26CA5.1.jpg) — {os.path.dirname(f)}", "eroare")
+        for f in v["nume_gresite"]: add("Fără cod", os.path.basename(f), f"Mută poza într-un folder cu codul produsului (ex. S99-156) — {os.path.dirname(f)}", "eroare")
         for s in v["fara_categorie"]: add("Categorie neacceptată", s, "Prefixul nu e pentru schiuri, clăpari, plăci sau boots: se sare", "atentie")
+        for s, mt in v.get("sarite", []): add("Sărit", s, mt + ": nu se procesează", "atentie")
         for s in v["lipsa_catalog"]: add("Lipsă din catalog", s, "Încarcă un catalog nou sau completează datele (dublu-click)", "eroare")
         for s, pr in v["date_suspecte"]: add("Date suspecte", s, pr + " (dublu-click pentru corectare)", "atentie")
-        for s, f in v["poze_lipsa"]: add("Poze lipsă", s, "Lipsește: " + f, "atentie")
+        for s, f in v["poze_lipsa"]: add("Poze lipsă", s, f, "atentie")
         n = i
         if n == 0: add("✓ Totul e în regulă", f"{len(g)} produse", "Poți procesa.", "")
         self.btn_corect.configure(state="normal" if (v["lipsa_catalog"] or v["date_suspecte"]) else "disabled")
@@ -436,7 +519,8 @@ class App:
     # ---- DE APROBAT
     def pagina_aproba(self, selecteaza=None):
         p = self.continut
-        titlu(p, "De aprobat", "Verifică pozele fiecărui produs. „Aprobă” le mută în folderul final; „Refă” te lasă să corectezi ceva și procesează din nou.").pack(anchor="w", fill="x")
+        titlu(p, "De aprobat", "Taste: Enter = aprobă  ·  Delete = șterge  ·  R = refă  ·  ↑ ↓ = alt produs. "
+              "„Aprobă” mută pozele în PROCESAT (site), PROCESAT_FARA_TEXT și SOCIAL.").pack(anchor="w", fill="x")
         corp = tk.Frame(p, bg=FUNDAL); corp.pack(fill="both", expand=True, pady=(10, 0))
         st = tk.Frame(corp, bg=FUNDAL, width=330); st.pack(side="left", fill="y"); st.pack_propagate(False)
         fr, self.t_apr = arbore(st, ("SKU", "Categorie", "!"), (100, 150, 40), 8)
@@ -455,12 +539,36 @@ class App:
         buton(bt, "↻  Refă…", self.refa, bg=PORTOCALIU).pack(side="left", padx=8)
         buton(bt, "✗  Șterge", self.sterge_unul, bg=ROSU).pack(side="left")
         buton(bt, "📁", lambda: self._produs_sel() and deschide(self._folder_sel()), bg=GRI).pack(side="left", padx=8)
-        self.var_banda = tk.BooleanVar(value=True)
-        tk.Checkbutton(bt, text="arată varianta cu bandă", variable=self.var_banda, bg=FUNDAL, fg=TEXT, font=(FONT, 10),
-                       activebackground=FUNDAL, command=self._arata_produs).pack(side="right")
+        self.var_vedere = tk.StringVar(value=getattr(self, "_vedere", ""))
+        vd = tk.Frame(dr, bg=FUNDAL); vd.pack(fill="x", pady=(0, 6))
+        tk.Label(vd, text="Arată pozele:", font=(FONT, 10, "bold"), fg=TEXT, bg=FUNDAL).pack(side="left", padx=(0, 6))
+        for et, v in (("Site", ""), ("Fără bandă", "FARA_TEXT"), ("Instagram", "INSTAGRAM"), ("TikTok", "TIKTOK")):
+            tk.Radiobutton(vd, text=et, value=v, variable=self.var_vedere, bg=FUNDAL, fg=TEXT, font=(FONT, 10), selectcolor="white",
+                           activebackground=FUNDAL, command=self._arata_produs).pack(side="left", padx=(0, 8))
         self.galerie = Derulant(dr, bg="white"); self.galerie.pack(fill="both", expand=True)
         self.t_apr.bind("<<TreeviewSelect>>", lambda e: self._arata_produs())
         self._umple_apr(selecteaza)
+        self._leaga_taste()
+
+    def _leaga_taste(self):
+        def tasta(fn):
+            def h(e):
+                if self.pagina != "aproba" or e.widget.winfo_toplevel() is not self.root: return
+                if isinstance(e.widget, (tk.Entry, ttk.Entry)): return
+                if e.keysym in ("Up", "Down") and isinstance(e.widget, ttk.Treeview): return
+                fn(); return "break"
+            return h
+        for k, fn in (("<Return>", self.aproba_unul), ("<KP_Enter>", self.aproba_unul), ("<Delete>", lambda: self.sterge_unul(False)),
+                      ("<BackSpace>", lambda: self.sterge_unul(False)), ("<r>", self.refa), ("<R>", self.refa),
+                      ("<Up>", lambda: self._muta_sel(-1)), ("<Down>", lambda: self._muta_sel(1))):
+            self.root.bind(k, tasta(fn))
+        self.t_apr.focus_set()
+
+    def _muta_sel(self, d):
+        kids = list(self.t_apr.get_children()); sku = self._produs_sel()
+        if not kids: return
+        i = kids.index(sku) + d if sku in kids else 0
+        if 0 <= i < len(kids): self.t_apr.selection_set(kids[i]); self.t_apr.see(kids[i])
 
     def _umple_apr(self, selecteaza=None):
         t = self.t_apr; t.delete(*t.get_children()); self._apr = {}
@@ -491,7 +599,8 @@ class App:
         g = self.galerie.interior
         for w in g.winfo_children(): w.destroy()
         self._gal_refs = []
-        sub = folder if self.var_banda.get() else os.path.join(folder, "FARA_TEXT")
+        self._vedere = self.var_vedere.get()
+        sub = os.path.join(folder, self._vedere) if self._vedere else folder
         fis = [f for f in (info.get("fisiere") or []) if os.path.exists(os.path.join(sub, f))]
         self.galerie.update_idletasks(); wg = self.galerie.winfo_width()
         lat = max(150, min(330, (wg - 70) // 3)) if wg > 200 else 240
@@ -514,20 +623,34 @@ class App:
         kids = list(self.t_apr.get_children()); urm = kids[kids.index(sku) + 1] if kids.index(sku) + 1 < len(kids) else None
         rel, _ = self._apr[sku]; M.aproba(self.iesire, rel, sku)
         self.stare(f"{sku} aprobat → {M.dest_final(self.iesire, rel, sku)}")
+        self._lista_site_mai_tarziu()
         self._umple_apr(urm)
+
+    def _lista_site_mai_tarziu(self):
+        """Lista PENTRU_SITE_NOI.xlsx se rescrie o singură dată după o serie de aprobări rapide."""
+        if getattr(self, "_job_lista", None): self.root.after_cancel(self._job_lista)
+        def scrie():
+            self._job_lista = None
+            try: M.scrie_lista_site(self.iesire)
+            except Exception: log.error(traceback.format_exc())
+            self.actualizeaza_catalog_info()
+        self._job_lista = self.root.after(1500, scrie)
 
     def aproba_toate(self, si_cu_atentionari):
         lst = [(s, r) for s, (r, inf) in self._apr.items() if si_cu_atentionari or not inf.get("note")]
         if not lst: messagebox.showinfo("SkiFoto", "Nu sunt produse fără observații."); return
         if not messagebox.askyesno("SkiFoto", f"Aprob {len(lst)} produse?"): return
         for s, r in lst: M.aproba(self.iesire, r, s)
-        self.stare(f"{len(lst)} produse aprobate."); self._umple_apr()
+        self.stare(f"{len(lst)} produse aprobate."); self._lista_site_mai_tarziu(); self._umple_apr()
 
-    def sterge_unul(self):
+    def sterge_unul(self, intreaba=True):
         sku = self._produs_sel()
         if not sku: return
-        if messagebox.askyesno("SkiFoto", f"Șterg pozele generate pentru {sku}?\n(Pozele tale originale nu sunt atinse.)"):
-            rel, _ = self._apr[sku]; M.respinge(self.iesire, rel, sku); self._umple_apr()
+        if intreaba and not messagebox.askyesno("SkiFoto", f"Șterg pozele generate pentru {sku}?\n(Pozele tale originale nu sunt atinse.)"):
+            return
+        kids = list(self.t_apr.get_children()); urm = kids[kids.index(sku) + 1] if kids.index(sku) + 1 < len(kids) else None
+        rel, _ = self._apr[sku]; M.respinge(self.iesire, rel, sku)
+        self.stare(f"{sku}: pozele generate au fost șterse (originalele sunt neatinse)."); self._umple_apr(urm)
 
     def refa(self):
         sku = self._produs_sel()
@@ -542,17 +665,18 @@ class App:
     def proceseaza_tot(self):
         if not self._setari_ok(): return
         g, gr = self._scaneaza()
-        noi = {k: v for k, v in g.items() if M.categorie(k) and M.stare_produs(self.iesire, v["rel"], k) == "nou"}
+        noi = {k: v for k, v in g.items() if M.procesabil(k) and M.stare_produs(self.iesire, v["rel"], k) == "nou"}
         if not noi:
             messagebox.showinfo("SkiFoto", "Nu am găsit produse noi.\n\nPentru a reface produse deja procesate folosește „Alege produse”."); return
-        self.porneste([(s, noi[s], None) for s in sorted(noi, key=M.cheie_sku)], verificare=True, gresite=gr)
+        self.porneste([(s, noi[s], None) for s in sorted(noi, key=M.cheie_sku)], verificare=True, gresite=gr,
+                      sinc=(g, gr, self.cfg["folder_poze"]))
 
     def _setari_ok(self):
         if not self.cfg.get("folder_poze") or not os.path.isdir(self.cfg["folder_poze"]):
             messagebox.showwarning("SkiFoto", "Alege mai întâi folderul cu poze din Setări."); self.setari(); return False
         return True
 
-    def porneste(self, lucrari, verificare=True, gresite=(), inapoi=None):
+    def porneste(self, lucrari, verificare=True, gresite=(), inapoi=None, sinc=None):
         if self.lucru and self.lucru.is_alive():
             messagebox.showinfo("SkiFoto", "O procesare rulează deja."); return
         if not self._setari_ok(): return
@@ -572,7 +696,7 @@ class App:
         self.inapoi = inapoi
         self.arata("progres", n=len(lucrari))
         self.t_start = time.time(); self.timpi = []
-        self.lucru = Procesare(lucrari, catalog, self.iesire, self.q); self.lucru.start()
+        self.lucru = Procesare(lucrari, catalog, self.iesire, self.q, sinc); self.lucru.start()
         self.stare(f"Procesez {len(lucrari)} produse…")
 
     def pauza(self):
@@ -602,7 +726,7 @@ class App:
         self.stare(text)
 
     def _m_fatal(self, text):
-        messagebox.showerror("SkiFoto", text); self.arata("start")
+        self.arata("start"); self.eroare(text)
 
     def _m_start(self, sku, i, n):
         if self.pagina != "progres": return
@@ -636,11 +760,13 @@ class App:
             self.root.deiconify(); self.root.lift(); self.root.bell()
         except Exception:
             pass
-        if M.CFG["verificare_inainte"]:
-            self.arata("aproba", selecteaza=self.inapoi)
+        asteapta = [r for r in rezultate if r["ok"] and not r.get("aprobat")]
+        if asteapta:
+            self.arata("aproba", selecteaza=self.inapoi or asteapta[0]["sku"])
+            self.stare(mesaj + f"  ·  {len(asteapta)} așteaptă aprobarea ta.")
         else:
-            if raport and messagebox.askyesno("SkiFoto", mesaj + "\n\nDeschid raportul?"): deschide(raport)
             self.arata("start")
+            if raport and messagebox.askyesno("SkiFoto", mesaj + "\n\nToate au intrat direct în PROCESAT. Deschid raportul?"): deschide(raport)
 
     def _m_cifre(self, n):
         if self.pagina != "start": return
@@ -680,10 +806,14 @@ class App:
 
     def _m_instaleaza(self, cale):
         try:
-            subprocess.Popen([cale, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], close_fds=True)
+            if MAC:
+                subprocess.Popen(["open", cale]); self._dlg_upd.destroy()
+                messagebox.showinfo("SkiFoto", "S-a deschis SkiFoto.dmg.\nTrage SkiFoto în Applications (Înlocuiește), apoi pornește-l din nou.")
+            else:
+                subprocess.Popen([cale, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], close_fds=True)
         except Exception as e:
             messagebox.showerror("SkiFoto", f"Nu pot porni actualizarea:\n{e}"); return
-        self.root.destroy()
+        if not MAC: self.root.destroy()
 
     def _m_eroare(self, text):
         if hasattr(self, "_dlg_upd"):
@@ -713,9 +843,10 @@ class App:
             else: fis.append(c)
         fp = self.cfg.get("folder_poze") or ""
         g, gr = M.gaseste_poze(fp, self.iesire, fisiere=fis)
-        g = {k: v for k, v in g.items() if M.categorie(k)}
+        g = {k: v for k, v in g.items() if M.procesabil(k)}
         if not g:
-            messagebox.showinfo("SkiFoto", "Nu am găsit poze cu nume de SKU (ex. 26CA5.jpg) în ce ai tras în fereastră."); return
+            messagebox.showinfo("SkiFoto", "Nu am găsit produse în ce ai tras în fereastră.\n"
+                                "Trage folderele produselor (ex. S99-156) sau poze cu nume de cod (ex. 26CA5.jpg)."); return
         if not messagebox.askyesno("SkiFoto", f"Procesez {len(g)} produse?\n\n" + ", ".join(sorted(g, key=M.cheie_sku)[:30])
                                    + ("…" if len(g) > 30 else "")): return
         self.porneste([(s, g[s], None) for s in sorted(g, key=M.cheie_sku)], verificare=True, gresite=gr)
@@ -731,8 +862,65 @@ class App:
 
     def deschide_rezultate(self):
         if self.iesire:
-            os.makedirs(self.iesire, exist_ok=True); deschide(self.iesire)
-        else: messagebox.showinfo("SkiFoto", "Alege mai întâi folderele din Setări.")
+            d = os.path.join(self.iesire, M.FOLDER_SITE); os.makedirs(d, exist_ok=True); deschide(d)
+        else: messagebox.showinfo("SkiFoto", "Alege mai întâi folderul cu poze din Setări.")
+
+    def pentru_site(self):
+        if not self.iesire: messagebox.showinfo("SkiFoto", "Alege mai întâi folderul cu poze din Setări."); return
+        lst = M.produse_pentru_site(self.iesire)
+        cale = M.scrie_lista_site(self.iesire) if lst else None
+        txt = (f"{len(lst)} produse au poze noi care nu au fost încă predate pentru site:\n"
+               + ", ".join(s for s, _ in lst[:25]) + ("…" if len(lst) > 25 else "")
+               + f"\n\nPozele sunt în {os.path.join(self.iesire, M.FOLDER_SITE)}\nLista: {cale or '(închide fișierul din Excel și încearcă din nou)'}"
+               "\n\nDupă ce trimiți lista celui care urcă pozele, apasă „Am predat lista”: "
+               "lista se păstrează cu data de azi, iar data viitoare apar doar produsele noi.") if lst else \
+              "Nu sunt produse noi pentru site. Toate pozele procesate au fost deja predate."
+        opt = [("📄  Deschide lista", "lista"), ("📁  Folderul PROCESAT", "folder"), ("✓  Am predat lista", "predat"), ("Închide", None)] if lst \
+            else [("📁  Folderul PROCESAT", "folder"), ("Închide", None)]
+        d = DialogIntrebare(self.root, "Pentru site", txt, opt)
+        if d.raspuns == "lista" and cale: deschide(cale)
+        elif d.raspuns == "folder": self.deschide_rezultate()
+        elif d.raspuns == "predat":
+            c, n = M.marcheaza_predat(self.iesire)
+            self.stare(f"{n} produse marcate ca predate. Lista: {c}"); self.actualizeaza_catalog_info()
+            if c and messagebox.askyesno("SkiFoto", f"{n} produse marcate ca predate.\nLista a fost salvată:\n{c}\n\nO deschid?"): deschide(c)
+
+    def pagina_fara(self):
+        p = self.continut
+        titlu(p, "Produse fără poze", "Produsele din catalog (cu stoc, din categoriile procesate) care nu au niciun folder "
+              "cu poze. Fă un folder cu codul produsului în folderul cu poze și pune pozele în el.").pack(anchor="w", fill="x")
+        bt = tk.Frame(p, bg=FUNDAL); bt.pack(fill="x", pady=10)
+        buton(bt, "💾  Salvează lista în Excel", self._salveaza_fara, bg=BLEU).pack(side="left")
+        buton(bt, "📁  Folderul cu poze", lambda: deschide(self.cfg.get("folder_poze", "")), bg=GRI).pack(side="left", padx=8)
+        self.lbl_fara = tk.Label(bt, text="Caut…", font=(FONT, 11, "bold"), fg=TEXT, bg=FUNDAL); self.lbl_fara.pack(side="left", padx=12)
+        fr, self.t_fara = arbore(p, ("Cod", "Marcă", "Model", "Mărime", "Categorie", "Stoc"), (130, 130, 280, 100, 240, 60), 18)
+        fr.pack(fill="both", expand=True); self._fara = []
+        def lucru():
+            try:
+                g, _ = self._scaneaza()
+                self.q.put(("fara", M.produse_fara_poze(M.incarca_catalog(), g or {})))
+            except Exception:
+                log.error(traceback.format_exc()); self.q.put(("fara", []))
+        threading.Thread(target=lucru, daemon=True).start()
+
+    def _m_fara(self, lst):
+        if self.pagina != "fara": return
+        self._fara = lst; t = self.t_fara
+        for i, (s, r) in enumerate(lst):
+            t.insert("", "end", values=(s, r.get("marca", ""), r.get("model", ""), r.get("dimensiune", ""),
+                                        r.get("categorie") or M.NUME_CATEGORII.get(M.categorie(s, r), ""), r.get("stoc", "")),
+                     tags=("r1" if i % 2 else "r2",))
+        self.lbl_fara.configure(text=f"{len(lst)} produse fără poze" if lst else "Toate produsele au poze. 👍")
+
+    def _salveaza_fara(self):
+        if not self._fara: messagebox.showinfo("SkiFoto", "Nu sunt produse fără poze."); return
+        cale = filedialog.asksaveasfilename(title="Salvează lista", defaultextension=".xlsx", initialfile="PRODUSE_FARA_POZE.xlsx",
+                                            initialdir=self.iesire or os.path.expanduser("~"), filetypes=[("Excel", "*.xlsx")])
+        if not cale: return
+        try:
+            M.scrie_fara_poze(self._fara, cale); deschide(cale)
+        except Exception as e:
+            log.error(traceback.format_exc()); self.eroare(f"Nu am putut salva lista:\n{e}")
 
     def setari(self, prima_data=False):
         DialogSetari(self.root, self.cfg, prima_data, la_salvare=self._setari_salvate)
@@ -750,7 +938,8 @@ class App:
                                          headers={"Accept": "application/vnd.github+json", "User-Agent": "SkiFoto"})
             with urllib.request.urlopen(req, timeout=10) as r: d = json.loads(r.read().decode())
             v = (d.get("tag_name") or "").lstrip("vV")
-            asset = next((a for a in d.get("assets", []) if a["name"].lower().endswith(".exe")), None)
+            ext = ".dmg" if MAC else ".exe"
+            asset = next((a for a in d.get("assets", []) if a["name"].lower().endswith(ext)), None)
             if asset and versiune_tuple(v) > versiune_tuple(VERSIUNE):
                 self.q.put(("update", v, asset["browser_download_url"], d.get("body") or ""))
         except Exception as e:
@@ -761,12 +950,12 @@ class App:
         if self.lucru and self.lucru.is_alive():
             messagebox.showinfo("SkiFoto", "Așteaptă să se termine procesarea, apoi actualizează."); return
         v, url, note = self._update
-        if not messagebox.askyesno("Actualizare SkiFoto", f"Instalez versiunea {v}?\n\n{note[:800]}\n\nProgramul se închide și pornește din nou singur."):
+        if not messagebox.askyesno("Actualizare SkiFoto", f"Instalez versiunea {v}?\n\n{note[:800]}\n\n" + ("Se descarcă SkiFoto.dmg; trage SkiFoto în Applications și înlocuiește versiunea veche." if MAC else "Programul se închide și pornește din nou singur.")):
             return
         self._dlg_upd = DialogProgres(self.root, f"Descarc SkiFoto {v}…")
         def lucru():
             try:
-                dest = os.path.join(tempfile.gettempdir(), f"SkiFoto_Setup_{v}.exe")
+                dest = os.path.join(tempfile.gettempdir(), f"SkiFoto_{v}.dmg" if MAC else f"SkiFoto_Setup_{v}.exe")
                 req = urllib.request.Request(url, headers={"User-Agent": "SkiFoto"})
                 with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
                     tot = int(r.headers.get("Content-Length") or 0); c = 0
@@ -802,7 +991,7 @@ class DialogIntrebare(Dialog):
     def __init__(self, parinte, titlu_, text, optiuni):
         super().__init__(parinte, "SkiFoto"); self.raspuns = None
         tk.Label(self, text=titlu_, font=(FONT, 13, "bold"), fg=BLEU_INCHIS, bg="white").pack(anchor="w", padx=20, pady=(18, 6))
-        tk.Label(self, text=text, font=(FONT, 10), fg=TEXT, bg="white", justify="left").pack(anchor="w", padx=20)
+        tk.Label(self, text=text, font=(FONT, 10), fg=TEXT, bg="white", justify="left", wraplength=620).pack(anchor="w", padx=20)
         bt = tk.Frame(self, bg="white"); bt.pack(fill="x", padx=20, pady=18)
         for i, (t, v) in enumerate(optiuni):
             buton(bt, t, lambda v=v: self._alege(v), bg=[BLEU, VERDE, GRI][min(i, 2)]).pack(side="left", padx=(0, 8))
@@ -830,31 +1019,57 @@ class DialogSetari(Dialog):
             w.grid(row=r, column=1, sticky="we", pady=6)
             if ajutor: tk.Label(f, text=ajutor, font=(FONT, 9), fg=GRI, bg="white").grid(row=r, column=2, sticky="w", padx=8)
         f.columnconfigure(1, weight=1)
-        for r, (k, et, aj) in enumerate([("folder_poze", "Folder poze", "ex. …\\SEZOANE\\2026\\POZE_2026"),
-                                         ("folder_rezultate", "Folder rezultate", "gol = PROCESATE lângă folderul cu poze")]):
+        for r, (k, et, aj) in enumerate([("folder_poze", "Folder poze", "folderul cu câte un folder pe produs"),
+                                         ("folder_rezultate", "Rezultate (opțional)", "gol = PROCESAT lângă folderul cu poze")]):
             fr = tk.Frame(f, bg="white"); self.v[k] = tk.StringVar(value=cfg.get(k, ""))
             ttk.Entry(fr, textvariable=self.v[k], width=58).pack(side="left", fill="x", expand=True)
             buton(fr, "Răsfoiește…", lambda k=k: self._alege(k), bg=GRI).pack(side="left", padx=(6, 0))
             rand(r, et, fr, aj)
-        self.v["dimensiune"] = tk.StringVar(value=str(cfg.get("dimensiune", 2000)))
-        rand(2, "Dimensiune poze (px)", ttk.Combobox(f, textvariable=self.v["dimensiune"], width=10,
-             values=["1000", "1200", "1500", "1600", "2000"]), "pătrat; se poate scrie și altă valoare")
-        self.v["calitate_jpg"] = tk.StringVar(value=str(cfg.get("calitate_jpg", 92)))
-        rand(3, "Calitate JPG", ttk.Spinbox(f, from_=70, to=100, textvariable=self.v["calitate_jpg"], width=8), "92 = foarte bună")
+        self.CLAR = [("Normală", "normala"), ("Puternică", "puternica")]
+        self.APR = [("Doar produsele cu ⚠ așteaptă aprobarea", "avertizari"), ("Toate așteaptă aprobarea", "toate"),
+                    ("Fără aprobare (totul direct în PROCESAT)", "niciuna")]
+        self.cb_clar = ttk.Combobox(f, state="readonly", width=14, values=[a for a, _ in self.CLAR])
+        self.cb_clar.current(next((i for i, (_, v) in enumerate(self.CLAR) if v == cfg.get("claritate")), 0))
+        rand(2, "Claritate", self.cb_clar, "Puternică = mai clar, mărește cu AI și pozele medii (mai lent)")
+        self.cb_apr = ttk.Combobox(f, state="readonly", width=40, values=[a for a, _ in self.APR])
+        self.cb_apr.current(next((i for i, (_, v) in enumerate(self.APR) if v == cfg.get("aprobare")), 0))
+        rand(3, "Aprobare", self.cb_apr)
+        # setari avansate: ascunse pana se apasa
+        self.av = tk.Frame(f, bg="white"); self.av_vizibil = False
+        self.btn_av = tk.Label(f, text="▸ Setări avansate", font=(FONT, 10, "underline"), fg=BLEU, bg="white", cursor="hand2")
+        self.btn_av.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 2)); self.btn_av.bind("<Button-1>", lambda e: self._comuta_av())
+        a = self.av; a.columnconfigure(1, weight=1)
+        def rand_av(r, et, w, aj=None):
+            tk.Label(a, text=et, font=(FONT, 10, "bold"), fg=TEXT, bg="white").grid(row=r, column=0, sticky="w", pady=5, padx=(0, 12))
+            w.grid(row=r, column=1, sticky="w", pady=5)
+            if aj: tk.Label(a, text=aj, font=(FONT, 9), fg=GRI, bg="white").grid(row=r, column=2, sticky="w", padx=8)
+        self.v["dimensiune"] = tk.StringVar(value=str(cfg.get("dimensiune", 1600)))
+        rand_av(0, "Mărime poze site (px)", ttk.Combobox(a, textvariable=self.v["dimensiune"], width=10,
+                values=["1200", "1500", "1600", "2000"]), "pătrat; 1600 e bun pentru site, eBay și Campsider")
+        self.v["tinta_kb"] = tk.StringVar(value=str(cfg.get("tinta_kb", 300)))
+        rand_av(1, "Mărime fișier (KB)", ttk.Combobox(a, textvariable=self.v["tinta_kb"], width=10, values=["200", "300", "500", "800"]),
+                "cât de mult se comprimă o poză")
         self.v["lungime_schi_implicita_cm"] = tk.StringVar(value=str(cfg.get("lungime_schi_implicita_cm", 160)))
-        rand(4, "Lungime schi implicită (cm)", ttk.Spinbox(f, from_=70, to=210, textvariable=self.v["lungime_schi_implicita_cm"], width=8),
-             "doar dacă lipsește din catalog")
+        rand_av(2, "Lungime schi implicită (cm)", ttk.Spinbox(a, from_=70, to=210, textvariable=self.v["lungime_schi_implicita_cm"], width=8),
+                "doar dacă lipsește din catalog")
         self.b = {}
-        for r, (k, t) in enumerate([("verificare_inainte", "Verific pozele înainte să ajungă în folderul final („De aprobat”)"),
-                                    ("set_fara_banda", "Salvează și setul fără bandă (FARA_TEXT, pentru eBay / Campsider)"),
-                                    ("sterge_sfoara", "Șterge sfoara turcoaz de la clăpari și boots")], start=5):
+        for r, (k, t) in enumerate([("set_fara_banda", "Fă și pozele fără bandă (PROCESAT_FARA_TEXT, pentru eBay / Campsider)"),
+                                    ("set_social", "Fă și pozele pentru Instagram și TikTok (SOCIAL)"),
+                                    ("copie_completa", "Pune în PROCESAT și produsele sărite (stoc 0, bețe, căști), cu pozele originale"),
+                                    ("sari_stoc_zero", "Sari produsele cu stoc 0"),
+                                    ("sterge_sfoara", "Șterge sfoara turcoaz de la clăpari și boots")], start=3):
             self.b[k] = tk.BooleanVar(value=bool(cfg.get(k, True)))
-            ttk.Checkbutton(f, text=t, variable=self.b[k]).grid(row=r, column=0, columnspan=3, sticky="w", pady=3)
+            ttk.Checkbutton(a, text=t, variable=self.b[k]).grid(row=r, column=0, columnspan=3, sticky="w", pady=2)
         bt = tk.Frame(self, bg="white"); bt.pack(fill="x", padx=20, pady=(0, 18))
         buton(bt, "Salvează", self._salveaza, bg=VERDE).pack(side="right")
         buton(bt, "Anulează", self.destroy, bg=GRI).pack(side="right", padx=8)
         tk.Label(bt, text=f"Setările se păstrează în {M.folder_date()}", font=(FONT, 8), fg=GRI, bg="white").pack(side="left")
         self.modal()
+
+    def _comuta_av(self):
+        self.av_vizibil = not self.av_vizibil
+        if self.av_vizibil: self.av.grid(row=5, column=0, columnspan=3, sticky="we"); self.btn_av.configure(text="▾ Setări avansate")
+        else: self.av.grid_remove(); self.btn_av.configure(text="▸ Setări avansate")
 
     def _alege(self, k):
         d = filedialog.askdirectory(parent=self, initialdir=self.v[k].get() or os.path.expanduser("~"))
@@ -865,13 +1080,16 @@ class DialogSetari(Dialog):
         if not fp or not os.path.isdir(fp):
             messagebox.showerror("SkiFoto", "Folderul cu poze nu există.", parent=self); return
         try:
-            dim = int(self.v["dimensiune"].get()); cal = int(self.v["calitate_jpg"].get())
+            dim = int(self.v["dimensiune"].get()); kb = int(self.v["tinta_kb"].get())
             lng = int(float(self.v["lungime_schi_implicita_cm"].get()))
-            assert 300 <= dim <= 4000 and 50 <= cal <= 100 and 60 <= lng <= 220
+            assert 300 <= dim <= 4000 and 50 <= kb <= 5000 and 60 <= lng <= 220
         except Exception:
-            messagebox.showerror("SkiFoto", "Verifică valorile: dimensiune 300–4000, calitate 50–100, lungime 60–220.", parent=self); return
+            messagebox.showerror("SkiFoto", "Verifică valorile: mărime 300–4000 px, fișier 50–5000 KB, lungime 60–220.", parent=self); return
         self.cfg.update(folder_poze=os.path.normpath(fp), folder_rezultate=os.path.normpath(self.v["folder_rezultate"].get().strip()) if self.v["folder_rezultate"].get().strip() else "",
-                        dimensiune=dim, calitate_jpg=cal, lungime_schi_implicita_cm=lng, **{k: v.get() for k, v in self.b.items()})
+                        dimensiune=dim, tinta_kb=kb, lungime_schi_implicita_cm=lng,
+                        claritate=self.CLAR[self.cb_clar.current()][1], aprobare=self.APR[self.cb_apr.current()][1],
+                        verificare_inainte=self.APR[self.cb_apr.current()][1] != "niciuna",
+                        **{k: v.get() for k, v in self.b.items()})
         self.destroy(); self.la_salvare()
 
 class DialogDate(Dialog):
@@ -948,11 +1166,15 @@ class DialogRefa(Dialog):
             self.invers = tk.BooleanVar(value=bool(opt.get("inverseaza_fata_spate")))
             ttk.Checkbutton(f, text="Poza laterală are vârful spre dreapta (mută lupele pe partea corectă)",
                             variable=self.dreapta).grid(row=r, column=0, columnspan=2, sticky="w", pady=3); r += 1
-            ttk.Checkbutton(f, text="Am inversat poza din față cu cea din spate (.1 ↔ .2)",
+            ttk.Checkbutton(f, text="Am inversat poza din față cu cea din spate",
                             variable=self.invers).grid(row=r, column=0, columnspan=2, sticky="w", pady=3); r += 1
         if cat_ == "placi":
-            disp = sorted(grup["poze"]); nume = lambda i: f"{sku}.jpg" if i == 0 else f"{sku}.{i}.jpg"
-            rl = dict(M.PLACI_ROLURI); rl.update(opt.get("roluri") or {}); self.roluri = {}
+            disp = sorted(grup["poze"]); nume = lambda i: os.path.basename(grup["poze"][i])
+            rl = dict(M.PLACI_ROLURI)
+            if grup.get("auto") or M.stil_crm(sku):          # ce a ales programul singur
+                pz, rr, _ = M.poze_pentru_procesare(sku, "placi", grup); inv = {v: k for k, v in grup["poze"].items()}
+                rl = {rol: inv.get(pz.get(i), -1) for rol, i in rr.items()}
+            rl.update(opt.get("roluri") or {}); self.roluri = {}
             for rol, et in [("intreaga", "Placa întreagă"), ("nose", "Nose + legătura din față"), ("legaturi", "Legăturile"), ("talpa", "Talpa")]:
                 tk.Label(f, text=et, font=(FONT, 10, "bold"), fg=TEXT, bg="white").grid(row=r, column=0, sticky="w")
                 cb = ttk.Combobox(f, state="readonly", width=16, values=[nume(i) for i in disp])
@@ -991,6 +1213,13 @@ class DialogRefa(Dialog):
 
 # ============================================================ NOTIFICARE WINDOWS
 def notifica(titlu_, text):
+    if MAC:
+        try:
+            esc = lambda t: t.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.Popen(["osascript", "-e", f'display notification "{esc(text)}" with title "{esc(titlu_)}"'])
+        except Exception as e:
+            log.info("Notificare: %s", e)
+        return
     if os.name != "nt": return
     try:
         from winotify import Notification
@@ -1011,6 +1240,11 @@ def autotest(cale_rezultat):
         m = M.masca_ai(im)
         linii.append(f"masca: {int((m > 0).sum())} px produs")
         assert (m > 0).sum() > 10000, "modelul nu a gasit obiectul de test"
+        linii.append(f"HEIC: {M.HEIC}, marire AI: {M.cale_model_marire()}")
+        assert M.HEIC, "lipseste suportul pentru poze .heic"
+        assert M.cale_model_marire(), "lipseste modelul de marire AI"
+        mic = M.mareste_ai(Image.new("RGB", (60, 40), (200, 30, 30)))
+        assert mic.size == (120, 80), "marirea AI nu merge"
         linii.append("banda: " + M.text_banda("clapari", {"marca": "Nordica", "model": "NXT N2", "dimensiune": "28 Mondo", "flex": "100"}, "26CA5")[0])
         linii.append("OK"); cod = 0
     except Exception:
