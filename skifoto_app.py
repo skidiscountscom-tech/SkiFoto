@@ -69,9 +69,13 @@ class Procesare(threading.Thread):
         except Exception as e:
             self.q.put(("fatal", f"Modelul AI nu a putut fi pornit:\n{e}")); return
         n = len(self.lucrari)
-        for i, (sku, grup, optiuni) in enumerate(self.lucrari, 1):
+        try: M.curata_neterminate(self.iesire)
+        except Exception: pass
+        stare = {"facute": 0}; blocaj = threading.Lock()
+
+        def unul(i, sku, grup, optiuni):
             self.pauza.wait()
-            if self.oprit: break
+            if self.oprit: return None
             self.q.put(("start", sku, i, n))
             t = time.time()
             folder = M.dest_verificare(self.iesire, grup["rel"], sku); aprobat = False
@@ -82,20 +86,37 @@ class Procesare(threading.Thread):
                     with open(os.path.join(folder, "_info.json"), encoding="utf-8") as f: inf = json.load(f)
                     inf["optiuni"] = optiuni
                     with open(os.path.join(folder, "_info.json"), "w", encoding="utf-8") as f: json.dump(inf, f, ensure_ascii=False)
-                thumbs = [miniatura(os.path.join(folder, x), 150) for x in fis[:4]]
+                thumbs = [os.path.join(folder, x) for x in fis[:4]]
                 if r["ok"] and not optiuni and not M.trebuie_aprobat(r):
                     folder = M.aproba(self.iesire, grup["rel"], sku); aprobat = True
+                    thumbs = [os.path.join(folder, x) for x in fis[:4]]
                 if not r["ok"] and M.CFG.get("copie_completa", True):
                     M.copiaza_original(self.iesire, sku, grup, "eroare")
                 rez = dict(sku=sku, cat=r["cat"], rel=grup["rel"], ok=r["ok"], note=r["note"], fisiere=fis,
-                           folder=folder, secunde=time.time() - t, aprobat=aprobat)
+                           folder=folder, secunde=time.time() - t, aprobat=aprobat, raport=r.get("raport") or [])
             except Exception as e:
                 log.error("Eroare la %s:\n%s", sku, traceback.format_exc())
                 thumbs = []
                 rez = dict(sku=sku, cat=M.categorie(sku), rel=grup["rel"], ok=False, note=[f"Eroare: {e}"],
                            fisiere=[], folder=None, secunde=time.time() - t, aprobat=False)
-            rezultate.append(rez)
-            self.q.put(("gata", rez, thumbs, i, n))
+            try: mici = [miniatura(p, 150) for p in thumbs]
+            except Exception: mici = []
+            with blocaj:
+                rezultate.append(rez); stare["facute"] += 1; k = stare["facute"]
+            self.q.put(("gata", rez, mici, k, n))
+            return rez
+
+        par = int(M.CFG.get("procesari_paralele") or 0)
+        if par <= 0: par = max(1, min(3, (os.cpu_count() or 2) // 4))
+        if par == 1 or n == 1:
+            for i, (sku, grup, optiuni) in enumerate(self.lucrari, 1):
+                if self.oprit: break
+                unul(i, sku, grup, optiuni)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=par) as ex:
+                for i, (sku, grup, optiuni) in enumerate(self.lucrari, 1):
+                    ex.submit(unul, i, sku, grup, optiuni)
         try:
             if self.sinc and not self.oprit:
                 self.q.put(("info", "Copiez în PROCESAT produsele sărite (stoc 0, bețe, căști…)…"))
@@ -353,13 +374,18 @@ class App:
                  "Folosește butoanele din stânga", font=(FONT, 14, "bold"), fg=TEXT, bg=RAND1).pack()
         tk.Label(zona, text="Pozele trase aici se procesează imediat, chiar dacă au mai fost procesate.\n"
                  f"Folder poze: {self.cfg.get('folder_poze') or '(nesetat)'}\n"
-                 f"Rezultate: {os.path.join(self.iesire, M.FOLDER_SITE) if self.iesire else '(nesetat)'}  ·  "
-                 f"{M.FOLDER_SITE_FT}  ·  {M.FOLDER_SOCIAL}",
+                 f"Rezultate: {os.path.join(self.iesire, M.FOLDER_PROCESAT) if self.iesire else '(nesetat)'}  "
+                 "(SITE · FARA_TEXT · GOOGLE · WEBP · INSTAGRAM · TIKTOK)",
                  font=(FONT, 10), fg=GRI, bg=RAND1, justify="center").pack(pady=(8, 30))
         threading.Thread(target=self._numara, daemon=True).start()
 
     def _numara(self):
         try:
+            try:                                 # 2.2.0 -> 2.2.1: rezultatele intr-un singur folder PROCESAT
+                if M.migreaza_structura(self.iesire): log.info("Rezultatele vechi au fost mutate in PROCESAT/…")
+                M.curata_neterminate(self.iesire)
+            except Exception:
+                log.error(traceback.format_exc())
             grupuri, gresite = self._scaneaza()
             if grupuri is None:
                 self.q.put(("cifre", {"nou": "–", "de aprobat": "–", "procesat": "–", "probleme": "–"})); return
@@ -520,7 +546,7 @@ class App:
     def pagina_aproba(self, selecteaza=None):
         p = self.continut
         titlu(p, "De aprobat", "Taste: Enter = aprobă  ·  Delete = șterge  ·  R = refă  ·  ↑ ↓ = alt produs. "
-              "„Aprobă” mută pozele în PROCESAT (site), PROCESAT_FARA_TEXT și SOCIAL.").pack(anchor="w", fill="x")
+              "„Aprobă” mută pozele în PROCESAT (SITE, FARA_TEXT, GOOGLE, WEBP, INSTAGRAM, TIKTOK).").pack(anchor="w", fill="x")
         corp = tk.Frame(p, bg=FUNDAL); corp.pack(fill="both", expand=True, pady=(10, 0))
         st = tk.Frame(corp, bg=FUNDAL, width=330); st.pack(side="left", fill="y"); st.pack_propagate(False)
         fr, self.t_apr = arbore(st, ("SKU", "Categorie", "!"), (100, 150, 40), 8)
@@ -730,14 +756,14 @@ class App:
 
     def _m_start(self, sku, i, n):
         if self.pagina != "progres": return
+        if i == 1: self._t_start = time.time()
         self.lbl_curent.configure(text=f"[{i}/{n}]  {sku}  —  {M.NUME_CATEGORII.get(M.categorie(sku), '')}")
-        self.pb.configure(value=i - 1)
 
     def _m_gata(self, rez, thumbs, i, n):
         self.timpi.append(rez["secunde"])
         if self.pagina != "progres": return
         self.pb.configure(value=i)
-        ramas = (n - i) * (sum(self.timpi) / len(self.timpi))
+        ramas = (n - i) * (time.time() - getattr(self, "_t_start", time.time())) / max(i, 1)
         self.lbl_timp.configure(text=f"{i} din {n} gata  ·  mai durează cam {int(ramas // 60)} min {int(ramas % 60)} s")
         for w in self.cadru_thumbs.winfo_children(): w.destroy()
         self._thumb_refs = [ImageTk.PhotoImage(t) for t in thumbs]
@@ -862,7 +888,7 @@ class App:
 
     def deschide_rezultate(self):
         if self.iesire:
-            d = os.path.join(self.iesire, M.FOLDER_SITE); os.makedirs(d, exist_ok=True); deschide(d)
+            d = os.path.join(self.iesire, M.FOLDER_PROCESAT); os.makedirs(d, exist_ok=True); deschide(d)
         else: messagebox.showinfo("SkiFoto", "Alege mai întâi folderul cu poze din Setări.")
 
     def pentru_site(self):
@@ -1034,10 +1060,16 @@ class DialogSetari(Dialog):
         self.cb_apr = ttk.Combobox(f, state="readonly", width=40, values=[a for a, _ in self.APR])
         self.cb_apr.current(next((i for i, (_, v) in enumerate(self.APR) if v == cfg.get("aprobare")), 0))
         rand(3, "Aprobare", self.cb_apr)
+        self.cb_stil = ttk.Combobox(f, state="readonly", width=28, values=[a for a, _ in M.NUME_STILURI])
+        self.cb_stil.current(next((i for i, (_, v) in enumerate(M.NUME_STILURI) if v == cfg.get("stil_culori")), 0))
+        rand(4, "Culori", self.cb_stil, "cum arată culorile produselor în poze")
+        self.v["text_social"] = tk.StringVar(value=cfg.get("text_social", "SCHIURIDEVANZARE.RO"))
+        rand(5, "Text pe pozele social", ttk.Entry(f, textvariable=self.v["text_social"], width=30),
+             "apare jos pe pozele pentru Instagram și TikTok")
         # setari avansate: ascunse pana se apasa
         self.av = tk.Frame(f, bg="white"); self.av_vizibil = False
         self.btn_av = tk.Label(f, text="▸ Setări avansate", font=(FONT, 10, "underline"), fg=BLEU, bg="white", cursor="hand2")
-        self.btn_av.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 2)); self.btn_av.bind("<Button-1>", lambda e: self._comuta_av())
+        self.btn_av.grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 2)); self.btn_av.bind("<Button-1>", lambda e: self._comuta_av())
         a = self.av; a.columnconfigure(1, weight=1)
         def rand_av(r, et, w, aj=None):
             tk.Label(a, text=et, font=(FONT, 10, "bold"), fg=TEXT, bg="white").grid(row=r, column=0, sticky="w", pady=5, padx=(0, 12))
@@ -1052,12 +1084,19 @@ class DialogSetari(Dialog):
         self.v["lungime_schi_implicita_cm"] = tk.StringVar(value=str(cfg.get("lungime_schi_implicita_cm", 160)))
         rand_av(2, "Lungime schi implicită (cm)", ttk.Spinbox(a, from_=70, to=210, textvariable=self.v["lungime_schi_implicita_cm"], width=8),
                 "doar dacă lipsește din catalog")
+        PAR = [("Automat", 0), ("1 (calculator slab)", 1), ("2", 2), ("3", 3), ("4", 4)]
+        self.PAR = PAR
+        self.cb_par = ttk.Combobox(a, state="readonly", width=18, values=[x for x, _ in PAR])
+        self.cb_par.current(next((i for i, (_, v) in enumerate(PAR) if v == int(cfg.get("procesari_paralele") or 0)), 0))
+        rand_av(3, "Produse procesate deodată", self.cb_par, "mai multe = mai repede, dacă procesorul e bun")
         self.b = {}
-        for r, (k, t) in enumerate([("set_fara_banda", "Fă și pozele fără bandă (PROCESAT_FARA_TEXT, pentru eBay / Campsider)"),
-                                    ("set_social", "Fă și pozele pentru Instagram și TikTok (SOCIAL)"),
+        for r, (k, t) in enumerate([("set_fara_banda", "Fă și pozele fără burtieră (FARA_TEXT – pentru eBay, Campsider)"),
+                                    ("set_google", "Fă prima poză curată pentru Google Shopping (GOOGLE)"),
+                                    ("set_webp", "Fă și pozele pentru site în format WebP (WEBP – mai mici, site mai rapid)"),
+                                    ("set_social", "Fă și pozele pentru Instagram și TikTok"),
                                     ("copie_completa", "Pune în PROCESAT și produsele sărite (stoc 0, bețe, căști), cu pozele originale"),
                                     ("sari_stoc_zero", "Sari produsele cu stoc 0"),
-                                    ("sterge_sfoara", "Șterge sfoara turcoaz de la clăpari și boots")], start=3):
+                                    ("sterge_sfoara", "Șterge sfoara turcoaz de la clăpari și boots")], start=4):
             self.b[k] = tk.BooleanVar(value=bool(cfg.get(k, True)))
             ttk.Checkbutton(a, text=t, variable=self.b[k]).grid(row=r, column=0, columnspan=3, sticky="w", pady=2)
         bt = tk.Frame(self, bg="white"); bt.pack(fill="x", padx=20, pady=(0, 18))
@@ -1068,7 +1107,7 @@ class DialogSetari(Dialog):
 
     def _comuta_av(self):
         self.av_vizibil = not self.av_vizibil
-        if self.av_vizibil: self.av.grid(row=5, column=0, columnspan=3, sticky="we"); self.btn_av.configure(text="▾ Setări avansate")
+        if self.av_vizibil: self.av.grid(row=7, column=0, columnspan=3, sticky="we"); self.btn_av.configure(text="▾ Setări avansate")
         else: self.av.grid_remove(); self.btn_av.configure(text="▸ Setări avansate")
 
     def _alege(self, k):
@@ -1089,6 +1128,9 @@ class DialogSetari(Dialog):
                         dimensiune=dim, tinta_kb=kb, lungime_schi_implicita_cm=lng,
                         claritate=self.CLAR[self.cb_clar.current()][1], aprobare=self.APR[self.cb_apr.current()][1],
                         verificare_inainte=self.APR[self.cb_apr.current()][1] != "niciuna",
+                        stil_culori=M.NUME_STILURI[self.cb_stil.current()][1],
+                        text_social=self.v["text_social"].get().strip(),
+                        procesari_paralele=self.PAR[self.cb_par.current()][1],
                         **{k: v.get() for k, v in self.b.items()})
         self.destroy(); self.la_salvare()
 

@@ -33,6 +33,21 @@ Modelul AI de decupare (`isnet-general-use`, 180 MB) se descarcă automat la con
   - Categoria se ia din coloana „Categorie”. Se sar automat: stoc 0, bețe, căști, mănuși, ciorapi, rachete.
   - Schiuri: programul alege singur poza cu perechea întreagă. Clăpari/boots: -1 lateral, -2 față, -3 spate. Snowboard: -3 placa întreagă, -1 nose, -2 legături.
 
+## Noutăți în 2.2.1
+
+- **Un singur folder `PROCESAT`**, cu subfoldere (rezultatele din 2.2.0 se mută singure la prima pornire):
+  - `PROCESAT/SITE/` — pozele cu burtieră, pentru site și Google Drive;
+  - `PROCESAT/FARA_TEXT/` — aceleași, fără burtieră (eBay, Campsider);
+  - `PROCESAT/GOOGLE/` — prima poză, curată (Google Shopping);
+  - `PROCESAT/WEBP/` — pozele pentru site în format WebP;
+  - `PROCESAT/INSTAGRAM/`, `PROCESAT/TIKTOK/` — cu textul din Setări (implicit `SCHIURIDEVANZARE.RO`).
+- **Clăpari**: colaj nou (claparul mare în stânga, 5 lupe în dreapta, fără texte): manșetă, catarame, vârf și călcâi talpă, eticheta cu mărimea (245 / 288 mm) luată din poza din spate. Burtieră și pe față și spate, clăparii la aceeași mărime. Vârful în dreapta e recunoscut singur; clăparii înclinați se îndreaptă.
+- **Schiuri / plăci**: vârfurile nu se mai suprapun, poza cu talpa în colaj, fața și talpa la aceeași mărime, plăcile colorate nu mai sunt tăiate.
+- **Culori**: stilul „Luminos + viu” (se poate schimba din Setări), albul corectat după fundal, aceeași lumină pe toate pozele unui clapar.
+- **Decupare mai curată**: obiectele străine mici dispar, golurile mici se umplu, marginea albă din jurul produsului se curăță. Produsul tăiat de marginea pozei se lipește de margine (doar notă în raport).
+- **Verificări**: codul de bare de pe eticheta din DEPOZIT trebuie să fie al folderului; o poză care nu seamănă cu celelalte (clăpari, boots) e semnalată.
+- **Mai repede**: mai multe produse deodată (Setări → avansate); dacă programul se oprește la mijloc, reia de unde a rămas.
+
 ## Noutăți în 2.2
 
 - **Rezultatele stau lângă folderul cu poze**, cu numele ca în Drive (`S99-156-1.jpg`, `-2`, `-3`…):
