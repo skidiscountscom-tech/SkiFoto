@@ -117,9 +117,9 @@ class Procesare(threading.Thread):
                     ex.submit(unul, i, sku, grup, optiuni)
         try:
             if self.sinc and not self.oprit:
-                self.q.put(("info", "Copiez în PROCESAT produsele sărite (stoc 0, bețe, căști…)…"))
+                self.q.put(("info", "Copiez în PROCESAT produsele fără colaj (bețe, căști…)…"))
                 M.sincronizeaza_copii(self.iesire, *self.sinc)
-            M.scrie_lista_site(self.iesire)
+            M.scrie_lista_zilei(self.iesire)
         except Exception:
             log.error(traceback.format_exc())
         raport = M.scrie_raport(rezultate, self.iesire) if rezultate else None
@@ -704,9 +704,16 @@ class App:
         grupuri = {s_: g for s_, g, _ in lucrari}
         if sinc: grupuri = dict(sinc[0])                   # in raport apar si produsele care doar se copiaza
         def lucru():
+            plan = {}
+            try:
+                if self.cfg.get("surse_poze"):
+                    plan = M.plan_surse(grupuri, M.scaneaza_surse(self.cfg.get("surse_poze")))
+            except Exception:
+                log.error(traceback.format_exc())
             try:
                 rap = M.raport_inainte(grupuri, M.incarca_catalog(), gresite, self.cfg.get("folder_poze"),
-                                       progres=lambda i, n, sku: self.q.put(("progres_dialog", dp, i / max(n, 1))))
+                                       progres=lambda i, n, sku: self.q.put(("progres_dialog", dp, i / max(n, 1))), plan=plan)
+                rap["plan"] = plan
             except Exception:
                 log.error(traceback.format_exc()); rap = None
             self.q.put(("raport_gata", dp, rap, lucrari, inapoi, sinc))
@@ -724,6 +731,19 @@ class App:
         d = DialogRaport(self.root, rap)
         if d.raspuns != "da": self.stare("Procesarea a fost anulată."); return
         bune = set(rap["de_procesat"])
+        plan = rap.get("plan") or {}
+        if plan:                                   # pozele din celelalte surse: se aduc acum, apoi se reciteste folderul
+            try:
+                grupuri = dict(sinc[0]) if sinc else {s_: g for s_, g, _ in lucrari}
+                n = M.aplica_surse(plan, grupuri, self.cfg.get("folder_poze"))
+                g2, gr2 = self._scaneaza()
+                lucrari = [(s_, g2[s_], o) if s_ in g2 else (s_, g, o) for s_, g, o in lucrari]
+                for s_ in plan:
+                    if s_ in g2 and s_ not in {x[0] for x in lucrari}: lucrari.append((s_, g2[s_], None))
+                if sinc: sinc = (g2, gr2, sinc[2])
+                self.stare(f"Am adus poze din alte surse pentru {n} produse.")
+            except Exception as e:
+                log.error(traceback.format_exc()); self.eroare(f"Nu am putut aduce pozele din celelalte surse:\n{e}")
         lucrari = [x for x in lucrari if x[0] in bune]
         if not lucrari and not (sinc and rap["rezumat"]["copiate"]):
             messagebox.showinfo("SkiFoto", "Nu a rămas niciun produs care se poate procesa."); return
@@ -1123,6 +1143,15 @@ class DialogSetari(Dialog):
         self.lbl_cat.pack(side="left")
         buton(fc, "📥  Încarcă catalog…", self._catalog, bg=GRI).pack(side="left", padx=(10, 0))
         rand(6, "Catalog produse", fc, "exportul din MASTER (.xlsx / .csv)")
+        fs = tk.Frame(f, bg="white")
+        self.lb_surse = tk.Listbox(fs, height=3, width=58, font=(FONT, 9), activestyle="none")
+        for x in cfg.get("surse_poze") or []: self.lb_surse.insert("end", x)
+        self.lb_surse.pack(side="left", fill="x", expand=True)
+        bs = tk.Frame(fs, bg="white"); bs.pack(side="left", padx=(6, 0))
+        buton(bs, "Adaugă folder…", self._adauga_sursa, bg=GRI).pack(fill="x")
+        buton(bs, "Șterge", self._sterge_sursa, bg=GRI).pack(fill="x", pady=(4, 0))
+        tk.Frame(bs, bg="white").pack()
+        rand(7, "Alte surse de poze", fs, "unde caută când un produs are sub 3 poze\n(în ordinea din listă; ex. Google Drive)")
         self.v["text_social"] = tk.StringVar(value=cfg.get("text_social", "SCHIURIDEVANZARE.RO"))
         rand(5, "Text pe pozele social", ttk.Entry(f, textvariable=self.v["text_social"], width=30),
              "apare jos pe pozele pentru Instagram și TikTok")
@@ -1172,6 +1201,17 @@ class DialogSetari(Dialog):
         if self.av_vizibil: self.av.grid(row=9, column=0, columnspan=3, sticky="we"); self.btn_av.configure(text="▾ Setări avansate")
         else: self.av.grid_remove(); self.btn_av.configure(text="▸ Setări avansate")
 
+    def _adauga_sursa(self):
+        d = filedialog.askdirectory(parent=self, title="Alege un folder cu poze (ex. din Google Drive)")
+        if not d: return
+        d = os.path.normpath(d)
+        if os.path.normpath(self.v["folder_poze"].get().strip() or "-") == d:
+            messagebox.showinfo("SkiFoto", "Acesta e chiar folderul de lucru.", parent=self); return
+        if d not in self.lb_surse.get(0, "end"): self.lb_surse.insert("end", d)
+
+    def _sterge_sursa(self):
+        for i in reversed(self.lb_surse.curselection()): self.lb_surse.delete(i)
+
     def _catalog(self):
         c = filedialog.askopenfilename(parent=self, filetypes=[("Catalog", "*.xlsx *.xls *.csv"), ("Toate", "*.*")])
         if not c: return
@@ -1214,6 +1254,7 @@ class DialogSetari(Dialog):
                         stil_culori=M.NUME_STILURI[self.cb_stil.current()][1],
                         text_social=self.v["text_social"].get().strip(),
                         procesari_paralele=self.PAR[self.cb_par.current()][1],
+                        surse_poze=list(self.lb_surse.get(0, "end")),
                         **{k: v.get() for k, v in self.b.items()})
         self.destroy(); self.la_salvare()
 

@@ -33,6 +33,10 @@ Modelul AI de decupare (`isnet-general-use`, 180 MB) se descarcă automat la con
   - Categoria se ia din coloana „Categorie”. Se sar automat: stoc 0, bețe, căști, mănuși, ciorapi, rachete.
   - Schiuri: programul alege singur poza cu perechea întreagă. Clăpari/boots: -1 lateral, -2 față, -3 spate. Snowboard: -3 placa întreagă, -1 nose, -2 legături.
 
+## Noutăți în 2.2.3
+
+- **Alte surse de poze** (Setări): unul sau mai multe foldere (ex. Google Drive pentru desktop, sezoane vechi). Dacă un produs are sub 3 poze în folderul de lucru, programul caută codul în surse, în ordine. Prima sursă care are cel puțin 3 poze dă tot setul (aceeași mărime și rezoluție); pozele vechi ale produsului se mută în `_GATA/_INLOCUITE/<cod>`. Dacă nicio sursă nu are 3 poze, produsul se procesează cu ce are. Sursele sunt doar citite, nu se modifică nimic în ele. Totul apare în raportul de dinainte de procesare.
+
 ## Noutăți în 2.2.2
 
 - **Mai simplu**: meniul are 4 butoane – Procesează, De aprobat, Rezultate, Setări.
