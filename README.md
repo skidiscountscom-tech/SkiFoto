@@ -33,6 +33,16 @@ Modelul AI de decupare (`isnet-general-use`, 180 MB) se descarcă automat la con
   - Categoria se ia din coloana „Categorie”. Se sar automat: stoc 0, bețe, căști, mănuși, ciorapi, rachete.
   - Schiuri: programul alege singur poza cu perechea întreagă. Clăpari/boots: -1 lateral, -2 față, -3 spate. Snowboard: -3 placa întreagă, -1 nose, -2 legături.
 
+## Noutăți în 2.2.2
+
+- **Mai simplu**: meniul are 4 butoane – Procesează, De aprobat, Rezultate, Setări.
+- **Fără istoric**: programul procesează tot ce găsește în folderul de lucru. După aprobare, folderul cu pozele originale se mută singur în `<folder poze>/_GATA`. În folderul de lucru rămân doar produsele neterminate. Ca să refaci un produs, îl muți înapoi din `_GATA`.
+- **Raport înainte de procesare**: la „Procesează” programul verifică folderele și catalogul (coduri lipsă din catalog, date lipsă, categorie diferită de cod, coduri dublate, poze lipsă / neclare / duplicate, nume greșite, produse deja procesate, catalog vechi) și pornește doar după „Continuă”. Raportul se poate salva în Excel.
+- **Stoc 0**: și produsele cu stoc 0 se procesează.
+- **Ce trebuie fotografiat**: pe prima pagină, lista produselor cu stoc care nu au poze (caută și în `_GATA`), cu salvare în Excel.
+- **Lista pentru site** se face automat: `PROCESAT/PENTRU_SITE_<data>.xlsx` cu produsele aprobate în ziua respectivă.
+- **Catalogul** se încarcă din Setări sau trăgând fișierul în fereastră. **„Reia tot de la zero”** e în Setări → avansate.
+
 ## Noutăți în 2.2.1
 
 - **Un singur folder `PROCESAT`**, cu subfoldere (rezultatele din 2.2.0 se mută singure la prima pornire):

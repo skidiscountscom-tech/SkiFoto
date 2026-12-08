@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 SkiFoto - motorul de procesare a pozelor (folosit de fereastra SkiFoto si din linia de comanda)
-Versiune 2.2.1 (2026-12-06)
+Versiune 2.2.2 (2026-12-08)
 
 Categorii (dupa prefixul din SKU):
   SCHIURI          SA SF SFS SFR SC SCF SCR ST SN   1 poza  -> 7 poze
@@ -45,7 +45,7 @@ def nota_raport(t):
     if t not in _CTX.raport: _CTX.raport.append(t)
 _LOCK = threading.RLock()              # indexul si mutarile de foldere: un singur fir odata
 
-VERSIUNE = "2.2.1"
+VERSIUNE = "2.2.2"
 
 # ============================================================ FOLDERE SI SETARI
 def folder_date():
@@ -83,12 +83,12 @@ SETARI_IMPLICITE = {
     "lungime_schi_implicita_cm": 160,
     "calitate_jpg": 92,
     "github_repo": "",
-    "sari_stoc_zero": True,
+    "sari_stoc_zero": False,       # 2.2.2: si produsele cu stoc 0 se proceseaza
     "text_social": "SCHIURIDEVANZARE.RO",  # textul de jos de pe pozele pentru Instagram / TikTok
     "set_google": True,            # GOOGLE: prima poza, curata
     "set_webp": True,              # PROCESAT_WEBP: pozele pentru site in format WebP
     "procesari_paralele": 0,       # 0 = automat dupa procesor
-    "versiune_setari": 221,
+    "versiune_setari": 222,
     "prefixe": {"schiuri": ["SA", "SF", "SFS", "SFR", "SC", "SCF", "SCR", "ST", "SN", "S"],
                 "clapari": ["CA", "CC", "CT", "CN", "C"],
                 "placi": ["WA", "WC", "WN", "W"],
@@ -122,6 +122,9 @@ def incarca_setari():
     if int(cfg.get("versiune_setari") or 0) < 221:          # 2.2.1: textul de pe pozele social
         if (cfg.get("text_social") or "").upper() in ("", "SKIDISCOUNTS.COM"): cfg["text_social"] = "SCHIURIDEVANZARE.RO"
         cfg["versiune_setari"] = 221
+    if int(cfg.get("versiune_setari") or 0) < 222:          # 2.2.2: fara istoric, stoc 0 procesat
+        cfg["sari_stoc_zero"] = False
+        cfg["versiune_setari"] = 222
     # prefixele noi adaugate in versiuni noi ajung si la cei cu setari vechi
     for cat, lst in SETARI_IMPLICITE["prefixe"].items():
         for pr in lst:
@@ -1383,7 +1386,10 @@ FOLDER_WEBP = os.path.join(FOLDER_PROCESAT, "WEBP")              # pozele pentru
 FOLDER_INSTAGRAM = os.path.join(FOLDER_PROCESAT, "INSTAGRAM"); FOLDER_TIKTOK = os.path.join(FOLDER_PROCESAT, "TIKTOK")
 FOLDER_SOCIAL = "INSTAGRAM, TIKTOK"
 SUBFOLDERE_PROCESAT = ("SITE", "FARA_TEXT", "GOOGLE", "WEBP", "INSTAGRAM", "TIKTOK")
-FOLDERE_IGNORATE = {"PROCESATE", "PROCESAT", "PROCESAT_FARA_TEXT", "FARA_TEXT", "SOCIAL", "INSTAGRAM", "TIKTOK",
+# Din 2.2.2: dupa aprobare, folderul cu pozele originale se muta in <folder poze>/_GATA.
+# In folderul de lucru raman doar produsele inca neprocesate; programul nu mai tine istoric.
+FOLDER_GATA = "_GATA"
+FOLDERE_IGNORATE = {FOLDER_GATA,"PROCESATE", "PROCESAT", "PROCESAT_FARA_TEXT", "FARA_TEXT", "SOCIAL", "INSTAGRAM", "TIKTOK",
                     FOLDER_VERIFICARE.upper()}
 
 def _ora_poza(p):
@@ -1420,6 +1426,7 @@ def gaseste_poze(folder, iesire, fisiere=None):
         parti = [] if rel == "." or rel.startswith("..") else rel.split(os.sep)
         if parti and parti[-1].upper() == sku: parti = parti[:-1]      # folder propriu al produsului
         g = grupuri.setdefault(sku, {"poze": {}, "rel": os.path.join(*parti) if parti else "", "auto": stil_crm(sku)})
+        g.setdefault("foldere", set()).add(os.path.dirname(p))
         if idx in g["poze"]: fara_numar.append((sku, p)); continue
         g["poze"][idx] = p
     for sku, p in sorted(fara_numar, key=lambda x: (x[0], _ora_poza(x[1]), x[1])):
@@ -1430,6 +1437,7 @@ def gaseste_poze(folder, iesire, fisiere=None):
         parti = [] if rel == "." or rel.startswith("..") else rel.split(os.sep)
         if parti and parti[-1].upper() == sku: parti = parti[:-1]
         g = grupuri.setdefault(sku, {"poze": {}, "rel": os.path.join(*parti) if parti else "", "auto": True})
+        g.setdefault("foldere", set()).add(os.path.dirname(p))
         g["auto"] = True
         g["poze"][max(list(g["poze"]) + [0]) + 1] = p
     return grupuri, gresite
@@ -1467,10 +1475,89 @@ def scrie_index(iesire, date):
     _INDEX.update(cale=p, mtime=os.path.getmtime(p), date=date)
 
 def stare_produs(iesire, rel, sku):
+    """Fara istoric: ce e in folderul de lucru e „nou”, afara de ce asteapta la „De aprobat”."""
     if os.path.isdir(dest_verificare(iesire, rel, sku)): return "de aprobat"
-    e = citeste_index(iesire).get(sku)
-    if e and e.get("sursa") in ("colaj", "respins") and os.path.isdir(dest_final(iesire, rel, sku)): return "procesat"
     return "nou"
+
+# ---------------- _GATA: pozele originale ale produselor terminate
+def folder_gata(folder_poze=None):
+    fp = folder_poze or CFG.get("folder_poze") or ""
+    return os.path.join(fp, FOLDER_GATA) if fp else None
+
+def _sterge_goale_in_sus(d, pana_la):
+    """Dupa mutare: folderele ramase goale (ex. POZE/Clapari) dispar, pana la folderul de lucru."""
+    d = os.path.abspath(d); pana_la = os.path.abspath(pana_la)
+    while d.startswith(pana_la + os.sep):
+        try:
+            if os.path.isdir(d) and not os.listdir(d): os.rmdir(d)
+            else: break
+        except OSError:
+            break
+        d = os.path.dirname(d)
+
+def muta_in_gata(surse, sku, folder_poze=None):
+    """Muta pozele originale ale produsului in _GATA, pastrand structura de foldere.
+    Daca produsul are folderul lui (ex. POZE/Clapari/25CC47), se muta tot folderul."""
+    fp = folder_poze or CFG.get("folder_poze") or ""
+    surse = [p for p in surse if p and os.path.exists(p)]
+    if not fp or not surse: return None
+    fp = os.path.abspath(fp); gata = os.path.join(fp, FOLDER_GATA)
+    with _LOCK:
+        d = os.path.dirname(os.path.abspath(surse[0]))
+        if not d.startswith(fp + os.sep) and d != fp: return None
+        if os.path.commonpath([d, gata]) == gata: return None
+        rel = os.path.relpath(d, fp)
+        propriu = (d != fp and all(os.path.dirname(os.path.abspath(p)) == d for p in surse)
+                   and _norm(os.path.basename(d)).startswith(_norm(cod_scurt(sku))))
+        if propriu:
+            altele = [f for f in os.listdir(d) if os.path.splitext(f)[1].lower() in EXT_POZE
+                      and os.path.join(d, f) not in {os.path.abspath(p) for p in surse}]
+            if altele: propriu = False                    # in folder sunt si pozele altui produs
+        if propriu:
+            dst = os.path.join(gata, rel)
+            if os.path.isdir(dst):
+                for f in os.listdir(d):
+                    t = os.path.join(dst, f)
+                    if os.path.isdir(t): shutil.rmtree(t, ignore_errors=True)
+                    elif os.path.exists(t): os.remove(t)
+                    shutil.move(os.path.join(d, f), t)
+                shutil.rmtree(d, ignore_errors=True)
+            else:
+                os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.move(d, dst)
+            _sterge_goale_in_sus(os.path.dirname(d), fp)
+            return dst
+        dst = os.path.join(gata, rel) if rel != "." else gata
+        os.makedirs(dst, exist_ok=True)
+        for p in surse:
+            t = os.path.join(dst, os.path.basename(p))
+            if os.path.exists(t): os.remove(t)
+            shutil.move(p, t)
+        _sterge_goale_in_sus(d, fp)
+        return dst
+
+def cauta_in_gata(folder_poze=None):
+    """Codurile produselor care au deja poze in _GATA (procesate inainte)."""
+    g = folder_gata(folder_poze)
+    if not g or not os.path.isdir(g): return {}
+    rez = {}
+    for p in glob.glob(os.path.join(g, "**", "*"), recursive=True):
+        if os.path.splitext(p)[1].lower() not in EXT_POZE: continue
+        stem = os.path.splitext(os.path.basename(p))[0].upper().replace(" ", "")
+        fold = os.path.basename(os.path.dirname(p)).upper().replace(" ", "")
+        sku, _ = citeste_nume(stem, fold)
+        if sku:
+            t = os.path.getmtime(p)
+            if t > rez.get(sku, 0): rez[sku] = t
+    return rez
+
+def reia_de_la_zero(iesire):
+    """Sterge istoricul si tot ce asteapta la „De aprobat”. Pozele din PROCESAT si _GATA raman."""
+    with _LOCK:
+        v = os.path.join(iesire, FOLDER_VERIFICARE)
+        if os.path.isdir(v): shutil.rmtree(v, ignore_errors=True)
+        try: os.remove(cale_index(iesire))
+        except OSError: pass
+        _INDEX.update(cale=None, mtime=None, date={})
 
 def copiaza_original(iesire, sku, grup, sursa="original"):
     """Pune in PROCESAT pozele originale (produse sarite sau cu eroare), ca PROCESAT sa fie complet."""
@@ -1496,21 +1583,14 @@ def _copiaza_original(iesire, sku, grup, sursa):
 def sincronizeaza_copii(iesire, grupuri, gresite, folder_poze):
     """Copie completa: produsele sarite (stoc 0, bete, casti…) si pozele cu nume necunoscut ajung neschimbate in PROCESAT."""
     if not CFG.get("copie_completa", True) or not iesire: return 0
-    n = 0; cat = _catalog_rapid(); idx = citeste_index(iesire)
-    for sku, g in grupuri.items():
-        if motiv_sarit(sku, din_catalog(cat, sku)) and (idx.get(sku) or {}).get("sursa") != "colaj" \
-                and not os.path.isdir(dest_final(iesire, g["rel"], sku)):
-            try: copiaza_original(iesire, sku, g); n += 1
+    n = 0; cat = _catalog_rapid()
+    for sku, g in list(grupuri.items()):
+        if motiv_sarit(sku, din_catalog(cat, sku)):          # bete, casti…: pozele merg neschimbate in PROCESAT
+            try:
+                copiaza_original(iesire, sku, g); n += 1
+                muta_in_gata([g["poze"][k] for k in sorted(g["poze"])], sku, folder_poze)
+                grupuri.pop(sku, None)
             except Exception as e: print("Copiere", sku, e)
-    for p in gresite:
-        try:
-            rel = os.path.relpath(p, folder_poze)
-            if rel.startswith(".."): continue
-            d = os.path.join(iesire, FOLDER_SITE, rel)
-            if not os.path.exists(d):
-                os.makedirs(os.path.dirname(d), exist_ok=True); shutil.copy2(p, d); n += 1
-        except Exception as e:
-            print("Copiere", p, e)
     return n
 
 def verifica(grupuri, catalog, gresite=()):
@@ -1536,6 +1616,91 @@ def verifica(grupuri, catalog, gresite=()):
         if cat_ == "schiuri" and 0 in poze: lipsa = []
         if lipsa: rez["poze_lipsa"].append((sku, "Lipsește: " + ", ".join(f"{sku}.jpg" if i == 0 else f"{sku}.{i}.jpg" for i in lipsa)))
     return rez
+
+def raport_inainte(grupuri, catalog, gresite=(), folder_poze=None, cu_poze=True, progres=None):
+    """Ce gaseste programul in folderele cu poze si in catalog, inainte de procesare.
+    Intoarce {"rezumat": {...}, "randuri": [(nivel, tip, cod, mesaj), ...]}
+    nivel: "rosu" = nu se poate procesa, "portocaliu" = se proceseaza cu observatii, "gri" = informativ."""
+    R = []; ok = set(); probleme = set(); copiate = set()
+    gata = cauta_in_gata(folder_poze)
+    inf = info_catalog()
+    if not inf:
+        R.append(("portocaliu", "Catalog", "", "Nu e încărcat niciun catalog: burtierele vor avea doar codul"))
+    else:
+        try:
+            zile = (datetime.datetime.now() - datetime.datetime.strptime(inf["importat"], "%d.%m.%Y %H:%M")).days
+            if zile >= 7: R.append(("portocaliu", "Catalog", "", f"Catalogul e încărcat de {zile} zile – încarcă unul nou din MASTER"))
+        except Exception:
+            pass
+    for p in gresite:
+        R.append(("rosu", "Nume greșit", "", f"{os.path.basename(p)} – nu știu la ce produs e (în {os.path.basename(os.path.dirname(p))})"))
+    lista = sorted(grupuri, key=cheie_sku)
+    for i, sku in enumerate(lista):
+        if progres: progres(i + 1, len(lista), sku)
+        g = grupuri[sku]; r = din_catalog(catalog, sku); cat_ = categorie(sku, r); greu = False
+        if len(g.get("foldere") or ()) > 1:
+            fl = sorted({os.path.relpath(f, folder_poze) if folder_poze else f for f in g["foldere"]})
+            R.append(("portocaliu", "Cod dublat", sku, "Același cod în mai multe foldere: " + " · ".join(fl)))
+        mt = motiv_sarit(sku, r)
+        if mt:
+            R.append(("gri", "Fără colaj", sku, f"{mt} – pozele se copiază neschimbate în PROCESAT")); copiate.add(sku); continue
+        if not r:
+            R.append(("portocaliu", "Nu e în catalog", sku, "nu există în catalog – burtiera va avea doar codul"))
+        else:
+            for p in verifica_inregistrare(sku, r):
+                R.append(("portocaliu", "Date catalog", sku, p))
+            cp = None
+            m = SKU_RE.match(sku)
+            if m:
+                for c_, lst_ in CFG["prefixe"].items():
+                    if m.group(2) in [x.upper() for x in lst_]: cp = c_
+            cc = categorie_din_text(r.get("categorie") or "") if r.get("categorie") else None
+            if cp and cc and cc not in ("sarit",) and cc != cp:
+                R.append(("portocaliu", "Categorie", sku, f"în catalog e la {NUME_CATEGORII.get(cc, cc)}, "
+                                                         f"codul arată {NUME_CATEGORII.get(cp, cp)}"))
+            if stoc(r) == 0: R.append(("gri", "Stoc 0", sku, "stoc 0 în catalog – se procesează oricum"))
+        poze = g["poze"]
+        if g.get("auto") or stil_crm(sku):
+            nec = 1 if cat_ == "schiuri" else 3
+            if len(poze) < nec:
+                R.append(("rosu" if not poze else "portocaliu", "Poze puține", sku, f"are {len(poze)} poze, trebuie cel puțin {nec}")); greu = not poze
+        else:
+            lipsa = [k for k in POZE_NECESARE[cat_] if k not in poze]
+            if cat_ == "schiuri" and 0 in poze: lipsa = []
+            if cat_ in ("placi", "schiuri"): lipsa = []          # rolurile pozelor se recunosc automat
+            if 0 in lipsa:
+                R.append(("rosu", "Poze lipsă", sku, f"lipsește poza principală {sku}.jpg (laterala)")); greu = True
+            elif lipsa:
+                R.append(("portocaliu", "Poze lipsă", sku, "lipsește: " + ", ".join(f"{sku}.{k}.jpg" for k in lipsa)))
+        if cu_poze:
+            try:
+                for n_ in avertizari_poze(poze): R.append(("portocaliu", "Calitate poze", sku, n_))
+            except Exception:
+                pass
+        if sku in gata:
+            R.append(("gri", "Refacere", sku, "a mai fost procesat (" + datetime.datetime.fromtimestamp(gata[sku]).strftime("%d.%m.%Y") +
+                      ") – se va reface"))
+        (probleme if greu else ok).add(sku)
+    ordine = {"rosu": 0, "portocaliu": 1, "gri": 2}
+    R.sort(key=lambda x: (ordine[x[0]], x[1], cheie_sku(x[2]) if x[2] else ("",)))
+    cu_obs = {x[2] for x in R if x[0] == "portocaliu" and x[2]} & ok
+    return {"rezumat": {"foldere": len(grupuri), "de_procesat": len(ok), "cu_observatii": len(cu_obs),
+                        "nu_se_pot": len(probleme), "copiate": len(copiate), "nume_gresite": len(gresite)},
+            "randuri": R, "de_procesat": sorted(ok, key=cheie_sku)}
+
+def scrie_raport_inainte(rap, cale):
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Verificare"
+    ws.append(["Nivel", "Tip", "Cod", "Ce am găsit"])
+    cul = {"rosu": "FFCDD2", "portocaliu": "FFE0B2", "gri": "ECEFF1"}
+    num = {"rosu": "Nu se poate procesa", "portocaliu": "Observație", "gri": "Informativ"}
+    for niv, tip, cod, msg in rap["randuri"]:
+        ws.append([num[niv], tip, cod, msg])
+        for c in ws[ws.max_row]: c.fill = PatternFill("solid", fgColor=cul[niv])
+    for c in ws[1]: c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1A237E")
+    for col, w in zip("ABCD", (20, 16, 14, 90)): ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"; wb.save(cale); return cale
 
 _FORME = {}
 def forma_obiect(p):
@@ -1882,6 +2047,12 @@ def _aproba(iesire, rel, sku):
     idx[sku] = {"rel": rel, "sursa": "colaj", "fisiere": info.get("fisiere") or [], "categorie": info.get("categorie"),
                 "text": info.get("text"), "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), "predat": False}
     scrie_index(iesire, idx)
+    try:
+        muta_in_gata(info.get("surse") or [], sku)
+    except Exception as e:
+        print("Mutare in _GATA", sku, e)
+    try: scrie_lista_zilei(iesire)
+    except Exception as e: print("Lista site", e)
     return dest_final(iesire, rel, sku)
 
 def respinge(iesire, rel, sku):
@@ -1893,9 +2064,7 @@ def respinge(iesire, rel, sku):
         surse = []
     shutil.rmtree(src, ignore_errors=True)
     _curata_goale(os.path.join(iesire, FOLDER_VERIFICARE))
-    surse = [p for p in surse if os.path.exists(p)]
-    if CFG.get("copie_completa", True) and surse and not os.path.isdir(dest_final(iesire, rel, sku)):
-        copiaza_original(iesire, sku, {"rel": rel, "poze": dict(enumerate(surse))}, sursa="respins")
+    # pozele originale raman in folderul de lucru: refaci pozele si procesezi din nou
 
 def trebuie_aprobat(rezultat):
     a = CFG.get("aprobare") or "avertizari"
@@ -1917,6 +2086,11 @@ def scrie_lista_site(iesire, cale=None):
     if not lst:
         if os.path.exists(cale) and cale.endswith("_NOI.xlsx"): os.remove(cale)
         return None
+    return _scrie_xlsx_site(lst, cale)
+
+def _scrie_xlsx_site(lst, cale):
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment
     cat = _catalog_rapid()
     wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Pentru site"
     cap = ["Cod", "Cod produs", "Marcă", "Model", "Mărime", "Categorie", "Nr. poze", "Folder", "Procesat la"]
@@ -1940,8 +2114,21 @@ def scrie_lista_site(iesire, cale=None):
         return None
     return cale
 
+def scrie_lista_zilei(iesire):
+    """PROCESAT/PENTRU_SITE_<azi>.xlsx: produsele aprobate azi (se actualizeaza la fiecare aprobare)."""
+    azi = datetime.datetime.now().strftime("%d.%m.%Y")
+    idx = citeste_index(iesire)
+    lst = sorted([(s, e) for s, e in idx.items() if e.get("sursa") == "colaj" and (e.get("data") or "").startswith(azi)],
+                 key=lambda x: cheie_sku(x[0]))
+    if not lst: return None
+    cale = os.path.join(iesire, FOLDER_PROCESAT, f"PENTRU_SITE_{azi}.xlsx")
+    os.makedirs(os.path.dirname(cale), exist_ok=True)
+    return _scrie_xlsx_site(lst, cale)
+
 def produse_fara_poze(catalog, grupuri):
     """Produsele din catalog (procesabile, cu stoc) care nu au niciun folder / nicio poza."""
+    grupuri = dict(grupuri)
+    for k in cauta_in_gata(): grupuri.setdefault(k, {})            # pozele din _GATA conteaza
     lst = []; scurte = {cod_scurt(k) for k in grupuri}       # 26B1 are poze daca exista folderul 26B1-265
     for sku, r in catalog.items():
         if sku in grupuri or not SKU_RE.match(sku or ""): continue
@@ -2021,6 +2208,7 @@ def main():
         if a.startswith("--poze="): cfg["folder_poze"] = a.split("=", 1)[1]
         if a.startswith("--rezultate="): cfg["folder_rezultate"] = a.split("=", 1)[1]
         if a.startswith("--catalog="): print("Catalog importat:", importa_catalog(a.split("=", 1)[1])[0], "produse")
+    configureaza(cfg)
     poze_dir, iesire = cfg["folder_poze"], folder_rezultate(cfg)
     if not os.path.isdir(poze_dir):
         print("Folderul cu poze nu există:", poze_dir); return 1
@@ -2040,7 +2228,7 @@ def main():
             folder = dest_verificare(iesire, g["rel"], sku)
             fis = salveaza_produs(r, folder, sku, [g["poze"][k] for k in sorted(g["poze"])]) if r["ok"] else []
             if r["ok"] and not trebuie_aprobat(r): folder = aproba(iesire, g["rel"], sku)
-            if not r["ok"] and CFG.get("copie_completa", True): copiaza_original(iesire, sku, g, "eroare")
+            pass                                    # erori: pozele raman in folderul de lucru
             rezultate.append(dict(sku=sku, cat=r["cat"], rel=g["rel"], ok=r["ok"], note=r["note"], fisiere=fis, folder=folder,
                                   raport=r.get("raport") or []))
             print(flush=True); print(f"[{i}] {sku:<10} {'OK' if r['ok'] else 'LIPSA'} {time.time()-t:.0f}s {'; '.join(r['note'])}")
@@ -2048,7 +2236,6 @@ def main():
             traceback.print_exc(); rezultate.append(dict(sku=sku, cat=categorie(sku), rel=g["rel"], ok=False, note=[f"Eroare: {e}"], fisiere=[]))
     n = sincronizeaza_copii(iesire, grupuri if not doar else {}, [] if doar else gresite, poze_dir)
     if n: print(f"Copiate neschimbat în {FOLDER_SITE}: {n}")
-    scrie_lista_site(iesire)
     if rezultate: print("Raport:", scrie_raport(rezultate, iesire))
     return 0
 
