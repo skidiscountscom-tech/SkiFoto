@@ -33,6 +33,20 @@ Modelul AI de decupare (`isnet-general-use`, 180 MB) se descarcă automat la con
   - Categoria se ia din coloana „Categorie”. Se sar automat: stoc 0, bețe, căști, mănuși, ciorapi, rachete.
   - Schiuri: programul alege singur poza cu perechea întreagă. Clăpari/boots: -1 lateral, -2 față, -3 spate. Snowboard: -3 placa întreagă, -1 nose, -2 legături.
 
+## Noutăți în 2.2.5
+
+- **Poze identice la mai multe mărimi** (ex. 25B1-24 … 25B1-30, cu aceleași poze): decupajul cu AI se face o singură dată și se refolosește; fiecare mărime primește totuși pozele ei în PROCESAT, cu mărimea ei pe burtieră. Produsele următoare se fac de aproape 2 ori mai repede.
+- **Mărimea din cod**: când produsul nu e în catalog sau nu are mărimea completată, burtiera ia mărimea din cod (25B1-265 → 26,5; 25C52-245 → 24,5 Mondo; S99-156 → 156 cm).
+- **Catalog automat** (Setări → „Catalog automat”): alegi folderul unde pui exporturile din MASTER (ex. EXPORTURI_2026 din Google Drive pentru desktop). Exportul nou (.xlsx / .csv) se încarcă singur la pornire și înainte de fiecare „Procesează”.
+
+## Noutăți în 2.2.4
+
+- **Folderul cu poze e doar citit.** Programul nu mai mută, nu mai copiază și nu mai șterge nimic în folderul cu pozele originale (ex. pozele CRM). Folderul `_GATA` din 2.2.2–2.2.3 nu mai există: la prima pornire, tot ce fusese mutat acolo se pune înapoi la locul lui, iar pozele înlocuite cu cele dintr-o sursă (`_GATA/_INLOCUITE`) revin în folderul produsului.
+- **Ce e gata se vede în `PROCESAT/SITE`**: un produs cu poze acolo nu se mai reface, decât dacă pozele originale s-au schimbat între timp. „Reia tot de la zero” face ca toate să se refacă.
+- **Alte surse de poze – regula nouă**: pozele din folderul principal au prioritate când sunt cel puțin 3. Altfel se folosește prima sursă cu cel puțin 3 poze (sau, dacă nicio sursă nu are 3, setul cel mai mare, fără amestec). Pozele din surse se citesc direct de acolo. Codul vechi fără mărime (`25B5`) se potrivește cu toate mărimile noi (`25B5-27`, `25B5-28`), iar folderele goale de produs sunt recunoscute. Produsele făcute din surse trec prin „De aprobat”.
+- **Ce trebuie fotografiat** arată doar produsele care nu au poze nicăieri (nici în folderul principal, nici în surse).
+- **Reparații**: produse căzute cu „No such file … .tmp” când reveneai la prima pagină în timpul procesării; eroare rară a AI-ului de decupare pe Mac; verificarea de versiune nouă pe Mac (certificate SSL); mesaj clar când catalogul nu e un .xlsx adevărat.
+
 ## Noutăți în 2.2.3
 
 - **Alte surse de poze** (Setări): unul sau mai multe foldere (ex. Google Drive pentru desktop, sezoane vechi). Dacă un produs are sub 3 poze în folderul de lucru, programul caută codul în surse, în ordine. Prima sursă care are cel puțin 3 poze dă tot setul (aceeași mărime și rezoluție); pozele vechi ale produsului se mută în `_GATA/_INLOCUITE/<cod>`. Dacă nicio sursă nu are 3 poze, produsul se procesează cu ce are. Sursele sunt doar citite, nu se modifică nimic în ele. Totul apare în raportul de dinainte de procesare.

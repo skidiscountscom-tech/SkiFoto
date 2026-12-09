@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 SkiFoto - motorul de procesare a pozelor (folosit de fereastra SkiFoto si din linia de comanda)
-Versiune 2.2.3 (2026-12-08)
+Versiune 2.2.5 (2026-12-09) – folderul cu poze e doar citit
 
 Categorii (dupa prefixul din SKU):
   SCHIURI          SA SF SFS SFR SC SCF SCR ST SN   1 poza  -> 7 poze
@@ -43,9 +43,18 @@ def nota_raport(t):
     """Observatie doar pentru raport: nu opreste produsul la „De aprobat”."""
     if not hasattr(_CTX, "raport"): ctx_nou()
     if t not in _CTX.raport: _CTX.raport.append(t)
-_LOCK = threading.RLock()              # indexul si mutarile de foldere: un singur fir odata
+_LOCK = threading.RLock()
 
-VERSIUNE = "2.2.3"
+def context_ssl():
+    """Certificatele pentru HTTPS (pe Mac, Python nu le gaseste singur)."""
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()              # indexul si mutarile de foldere: un singur fir odata
+
+VERSIUNE = "2.2.5"
 
 # ============================================================ FOLDERE SI SETARI
 def folder_date():
@@ -79,7 +88,9 @@ SETARI_IMPLICITE = {
     "uniformizare": "burtiera",    # burtiera = burtiera pe toate pozele; spatiu = acelasi loc liber, fara burtiera
     "stil_culori": "luminos_viu",  # luminos_viu / natural / luminos / mediu / viu
     "sterge_sfoara": True,
-    "surse_poze": [],              # alte foldere unde se cauta poze cand un produs are sub 3 (in ordine)
+    "surse_poze": [],
+    "folder_catalog": "",          # folder (ex. EXPORTURI din Google Drive) din care catalogul se incarca singur
+    "catalog_auto": {},            # fisier -> data modificarii la ultima incarcare automata              # alte foldere unde se cauta poze cand un produs are sub 3 (in ordine)
     "verificare_inainte": True,
     "lungime_schi_implicita_cm": 160,
     "calitate_jpg": 92,
@@ -173,7 +184,7 @@ def descarca_model(progres=None):
     dest = os.path.join(folder_date(), "models", MODEL_NUME)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     tmp = dest + ".part"
-    with urllib.request.urlopen(MODEL_URL, timeout=60) as r, open(tmp, "wb") as f:
+    with urllib.request.urlopen(MODEL_URL, timeout=60, context=context_ssl()) as r, open(tmp, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0); citit = 0
         while True:
             b = r.read(1 << 20)
@@ -202,7 +213,11 @@ def masca_ai(rgb):
     im = np.array(rgb.convert("RGB").resize((1024, 1024), Image.LANCZOS)).astype(np.float64)
     im = im / max(im.max(), 1e-6)
     x = ((im - 0.5) / 1.0).transpose(2, 0, 1)[None].astype(np.float32)
-    pred = sess.run(None, {sess.get_inputs()[0].name: x})[0][:, 0, :, :]
+    try:
+        pred = sess.run(None, {sess.get_inputs()[0].name: x})[0][:, 0, :, :]
+    except Exception:                       # rar, pe Mac, cand doua produse se decupeaza deodata: reincerc singur
+        with _LOCK:
+            pred = sess.run(None, {sess.get_inputs()[0].name: x})[0][:, 0, :, :]
     ma, mi = pred.max(), pred.min()
     pred = np.squeeze((pred - mi) / max(ma - mi, 1e-9))
     m = Image.fromarray((pred * 255).astype(np.uint8), "L").resize(rgb.size, Image.LANCZOS)
@@ -225,9 +240,32 @@ def masca_fundal_alb(a):
     umbra = (hsv[..., 1] < 28) & (hsv[..., 2] > 185)
     return ((~fundal) & (~umbra)).astype(np.uint8) * 255
 
+_CACHE_DEC = {}; _CACHE_ORD = []
+
 def decupeaza_ai(rgb):
+    """Decupare cu AI. Aceeasi poza (ex. 25B1 copiata la toate marimile 25B1-24 … 25B1-30) se decupeaza o singura
+    data: rezultatul se pastreaza in memorie si se refoloseste (burtiera difera, decupajul nu)."""
+    import hashlib
+    a = np.array(rgb.convert("RGB"))
+    k = hashlib.blake2b(a.tobytes(), digest_size=16).hexdigest() + str(a.shape) + str(CFG.get("sterge_sfoara"))
+    with _LOCK:
+        if k in _CACHE_DEC:
+            r = _CACHE_DEC[k]
+            if hasattr(_CTX, "margini"): _CTX.margini = set(r[1])
+            for n_ in r[2]: nota_raport(n_)
+            return r[0].copy()
+    rap0 = list(getattr(_CTX, "raport", []))
+    o = _decupeaza_ai(rgb, a)
+    with _LOCK:
+        _CACHE_DEC[k] = (o.copy(), set(getattr(_CTX, "margini", set())),
+                         [x for x in getattr(_CTX, "raport", []) if x not in rap0])
+        _CACHE_ORD.append(k)
+        while len(_CACHE_ORD) > 24: _CACHE_DEC.pop(_CACHE_ORD.pop(0), None)
+    return o
+
+def _decupeaza_ai(rgb, a):
     """Decupare cu AI; pe fundal alb se adauga si ce AI-ul ar sterge gresit (placi verzi, grafica colorata)."""
-    a = np.array(rgb.convert("RGB")); m = masca_ai(rgb)
+    m = masca_ai(rgb)
     mf = masca_fundal_alb(a)
     if mf is not None:
         mf = cv2.morphologyEx(mf, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
@@ -369,8 +407,21 @@ def mareste_ai(rgb):
             out[y * 2:y * 2 + hh, x * 2:x * 2 + ww] = r[ty:ty + hh, tx:tx + ww]
     return Image.fromarray((np.clip(out, 0, 1) * 255).round().astype(np.uint8))
 
+_CACHE_MAR = {}
+
 def mareste_decupaj(rgba):
-    """Dubleaza un decupaj (cu transparenta) cu AI: detaliile raman clare cand bucata e marita in lupa."""
+    """Dubleaza un decupaj (cu transparenta) cu AI: detaliile raman clare cand bucata e marita in lupa.
+    Aceeasi bucata (poze identice la mai multe marimi) se mareste o singura data."""
+    import hashlib
+    k = hashlib.blake2b(np.asarray(rgba).tobytes(), digest_size=16).hexdigest() + str(rgba.size)
+    if k in _CACHE_MAR: return _CACHE_MAR[k].copy()
+    r = _mareste_decupaj(rgba)
+    with _LOCK:
+        if len(_CACHE_MAR) > 8: _CACHE_MAR.clear()
+        _CACHE_MAR[k] = r.copy()
+    return r
+
+def _mareste_decupaj(rgba):
     try:
         if cale_model_marire() is None or rgba.width * rgba.height > 2_000_000: return rgba
         rgb = Image.new("RGB", rgba.size, "white"); rgb.paste(rgba, mask=rgba.getchannel("A"))
@@ -1209,7 +1260,11 @@ def _citeste_randuri(path):
     ext = os.path.splitext(path)[1].lower()
     if ext in (".xlsx", ".xlsm"):
         import openpyxl
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        except Exception:
+            raise ValueError("Fișierul nu e un Excel .xlsx adevărat (poate e Numbers sau .xls vechi). "
+                             "Deschide-l și salvează-l ca .xlsx sau .csv, apoi încarcă-l din nou.")
         foi = sorted(wb.worksheets, key=lambda w: 0 if _norm(w.title) == "CATALOG" else 1)
         for ws in foi:
             randuri = [[_text_celula(v) for v in r] for r in ws.iter_rows(values_only=True)]
@@ -1266,6 +1321,29 @@ def _citeste_surse():
     if "surse" in d: return d["surse"]
     if "produse" in d: return {d.get("fisier") or "catalog": {k: d.get(k) for k in ("foaie", "importat", "produse")}}
     return {}
+
+def catalog_automat(folder=None):
+    """Incarca singur exporturile noi (.xlsx / .csv) din folderul de catalog (ex. EXPORTURI_2026 din Google Drive).
+    Intoarce lista fisierelor incarcate acum."""
+    folder = folder if folder is not None else CFG.get("folder_catalog")
+    if not folder or not os.path.isdir(folder): return []
+    vazute = dict(CFG.get("catalog_auto") or {}); noi = []
+    fis = [os.path.join(folder, f) for f in os.listdir(folder)
+           if f.lower().endswith((".xlsx", ".csv")) and not f.startswith(("~$", "."))]
+    for p in sorted(fis, key=os.path.getmtime):
+        t = os.path.getmtime(p)
+        if vazute.get(p) and vazute[p] >= t: continue
+        try:
+            importa_catalog(p); vazute[p] = t; noi.append(os.path.basename(p))
+        except Exception as e:
+            print("Catalog automat", p, e); vazute[p] = t
+    if noi or vazute != (CFG.get("catalog_auto") or {}):
+        CFG["catalog_auto"] = vazute
+        try:
+            c = incarca_setari(); c["catalog_auto"] = vazute; salveaza_setari(c)
+        except Exception as e:
+            print("Setari", e)
+    return noi
 
 def info_catalog():
     surse = _citeste_surse()
@@ -1334,8 +1412,29 @@ def verifica_inregistrare(sku, r):
             pr.append(f"Marcă posibil greșită: „{marca}” → {corect}?")
     return pr
 
+def marime_din_cod(sku, cat_):
+    """25B1-265 -> 26.5 (Mondo), 25C52-27 -> 27, S99-156 -> 156 cm. None daca nu se poate."""
+    m = SKU_RE.match(sku or "")
+    if not m or not m.group(4) or not m.group(4).isdigit(): return None
+    x = m.group(4)
+    if cat_ in ("clapari", "boots"):
+        v = int(x) / 10 if len(x) == 3 else float(x)
+        return v if 10 <= v <= 35 else None
+    if cat_ in ("schiuri", "placi"):
+        v = float(x)
+        return v if LIMITE[cat_][0] <= v <= LIMITE[cat_][1] else None
+    return None
+
 def text_banda(cat_, r, sku):
-    if not r: return sku, None
+    if not r:
+        v = marime_din_cod(sku, cat_)              # fara catalog: macar marimea din cod (25B1-265 -> 26,5)
+        if v is None: return sku, None
+        if cat_ in ("clapari", "boots"):
+            return f"{v:g}".replace(".", ",") + (" Mondo" if cat_ == "clapari" else " cm"), None
+        return f"{v:g} cm", v
+    if not parse_dimensiune(r.get("dimensiune"))[0] and not re.search(r"\d\s*-\s*\d", r.get("dimensiune") or ""):
+        v = marime_din_cod(sku, cat_)              # catalog fara marime: o iau din cod
+        if v is not None: r = dict(r, dimensiune=f"{v:g}")
     nume = " ".join(x for x in (r.get("marca", ""), r.get("model", "")) if x).upper() or sku
     parti = [nume]; v, u = parse_dimensiune(r.get("dimensiune"))
     L = v if (cat_ in ("schiuri", "placi") and v and LIMITE[cat_][0] <= v <= LIMITE[cat_][1]) else None
@@ -1370,6 +1469,11 @@ def citeste_nume(stem, folder=""):
             if rest == "": return f, 0
             m = re.fullmatch(r"[._-](\d{1,2})", rest)
             if m: return f, int(m.group(1))
+        m = NUME_RE.match(stem)
+        if m and re.match(r"\d{2}", stem):  # poza cu propriul cod (25B5.jpg intr-un folder „SkiFoto 2025”): codul din nume
+            baza, mar, idx = m.group(1), m.group(2), m.group(3)
+            if mar and idx is None and mar.isdigit() and len(mar) == 1: mar, idx = None, mar
+            return (f"{baza}-{mar}" if mar else baza), int(idx or 0)
         return f, None                 # orice alt nume in folderul produsului (IMG_1234, salomon-max…)
     m = NUME_RE.match(stem)
     if not m: return None, None
@@ -1387,8 +1491,8 @@ FOLDER_WEBP = os.path.join(FOLDER_PROCESAT, "WEBP")              # pozele pentru
 FOLDER_INSTAGRAM = os.path.join(FOLDER_PROCESAT, "INSTAGRAM"); FOLDER_TIKTOK = os.path.join(FOLDER_PROCESAT, "TIKTOK")
 FOLDER_SOCIAL = "INSTAGRAM, TIKTOK"
 SUBFOLDERE_PROCESAT = ("SITE", "FARA_TEXT", "GOOGLE", "WEBP", "INSTAGRAM", "TIKTOK")
-# Din 2.2.2: dupa aprobare, folderul cu pozele originale se muta in <folder poze>/_GATA.
-# In folderul de lucru raman doar produsele inca neprocesate; programul nu mai tine istoric.
+# 2.2.2–2.2.3 mutau pozele originale in <folder poze>/_GATA. Din 2.2.4 folderul cu poze e DOAR CITIT:
+# programul nu muta, nu copiaza si nu sterge nimic acolo; ce s-a mutat se pune inapoi (restaureaza_gata).
 FOLDER_GATA = "_GATA"
 FOLDERE_IGNORATE = {FOLDER_GATA,"PROCESATE", "PROCESAT", "PROCESAT_FARA_TEXT", "FARA_TEXT", "SOCIAL", "INSTAGRAM", "TIKTOK",
                     FOLDER_VERIFICARE.upper()}
@@ -1407,6 +1511,7 @@ def _ora_poza(p):
 def gaseste_poze(folder, iesire, fisiere=None):
     """Grupeaza pozele pe SKU. Intoarce (grupuri, nume_gresite)."""
     grupuri = {}; gresite = []
+    fisiere_scanate_tot = fisiere is None
     if fisiere is None:
         fisiere = glob.glob(os.path.join(folder, "**", "*"), recursive=True)
     fara_numar = []
@@ -1441,6 +1546,15 @@ def gaseste_poze(folder, iesire, fisiere=None):
         g.setdefault("foldere", set()).add(os.path.dirname(p))
         g["auto"] = True
         g["poze"][max(list(g["poze"]) + [0]) + 1] = p
+    if folder and fisiere_scanate_tot:
+        # foldere de produs fara nicio poza (ex. 25B5-27 gol): pozele pot veni din „Alte surse de poze”
+        for d, sub, fis in os.walk(folder):
+            sub[:] = [x for x in sub if x.upper() not in FOLDERE_IGNORATE]
+            nume = os.path.basename(d).upper().replace(" ", "")
+            if d == folder or sub or not SKU_RE.match(nume) or nume in grupuri: continue
+            if any(os.path.splitext(f)[1].lower() in EXT_POZE for f in fis): continue
+            rel = os.path.relpath(os.path.dirname(d), folder)
+            grupuri[nume] = {"poze": {}, "rel": "" if rel == "." else rel, "auto": stil_crm(nume), "foldere": {d}, "gol": True}
     return grupuri, gresite
 
 def dest_final(iesire, rel, sku): return os.path.join(iesire, FOLDER_SITE, rel, sku)
@@ -1475,66 +1589,70 @@ def scrie_index(iesire, date):
     os.replace(p + ".tmp", p)
     _INDEX.update(cale=p, mtime=os.path.getmtime(p), date=date)
 
-def stare_produs(iesire, rel, sku):
-    """Fara istoric: ce e in folderul de lucru e „nou”, afara de ce asteapta la „De aprobat”."""
+def _mtime_max(fisiere):
+    t = 0
+    for p in fisiere:
+        try: t = max(t, os.path.getmtime(p))
+        except OSError: pass
+    return t
+
+def stare_produs(iesire, rel, sku, poze=None):
+    """„de aprobat” daca asteapta in _IN_VERIFICARE; „procesat” daca are deja poze in PROCESAT/SITE, mai noi decat
+    pozele originale si decat ultimul „Reia tot de la zero”; altfel „nou” (si cand pozele originale s-au schimbat)."""
     if os.path.isdir(dest_verificare(iesire, rel, sku)): return "de aprobat"
+    d = dest_final(iesire, rel, sku)
+    if os.path.isdir(d):
+        rez = [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(".jpg")]
+        t = _mtime_max(rez)
+        if rez and t >= float(CFG.get("reia_de_la") or 0) and t >= _mtime_max((poze or {}).values()):
+            return "procesat"
     return "nou"
+
+def restaureaza_gata(folder_poze=None):
+    """Pune inapoi in folderul cu poze tot ce au mutat 2.2.2–2.2.3 in _GATA; unde pozele au fost inlocuite cu cele
+    dintr-o sursa (_GATA/_INLOCUITE/<cod>), pune inapoi pozele originale si sterge copiile. Intoarce cate a mutat."""
+    fp = os.path.abspath(folder_poze or CFG.get("folder_poze") or "")
+    gata = os.path.join(fp, FOLDER_GATA)
+    if not fp or not os.path.isdir(gata): return 0
+    n = 0
+    def muta(src, dst):
+        nonlocal n
+        if os.path.isdir(src):
+            os.makedirs(dst, exist_ok=True)
+            for x in os.listdir(src): muta(os.path.join(src, x), os.path.join(dst, x))
+            try: os.rmdir(src)
+            except OSError: pass
+        elif not os.path.exists(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.move(src, dst); n += 1
+    with _LOCK:
+        inloc = os.path.join(gata, "_INLOCUITE")
+        for x in os.listdir(gata):
+            if x != "_INLOCUITE": muta(os.path.join(gata, x), os.path.join(fp, x))
+        if os.path.isdir(inloc):
+            for sku in os.listdir(inloc):
+                src = os.path.join(inloc, sku)
+                if not os.path.isdir(src): continue
+                tinta = None
+                for d, sub, _ in os.walk(fp):
+                    sub[:] = [y for y in sub if y.upper() not in FOLDERE_IGNORATE]
+                    if os.path.basename(d).upper().replace(" ", "") == sku.upper(): tinta = d; break
+                if tinta:                                   # copiile aduse din sursa pleaca, originalele revin
+                    for f in os.listdir(tinta):
+                        if os.path.splitext(f)[1].lower() in EXT_POZE: os.remove(os.path.join(tinta, f))
+                else:
+                    tinta = os.path.join(fp, sku)
+                muta(src, tinta)
+            try: os.rmdir(inloc)
+            except OSError: pass
+        _curata_goale(gata)
+        try: os.rmdir(gata)
+        except OSError: pass
+    return n
 
 # ---------------- _GATA: pozele originale ale produselor terminate
 def folder_gata(folder_poze=None):
     fp = folder_poze or CFG.get("folder_poze") or ""
     return os.path.join(fp, FOLDER_GATA) if fp else None
-
-def _sterge_goale_in_sus(d, pana_la):
-    """Dupa mutare: folderele ramase goale (ex. POZE/Clapari) dispar, pana la folderul de lucru."""
-    d = os.path.abspath(d); pana_la = os.path.abspath(pana_la)
-    while d.startswith(pana_la + os.sep):
-        try:
-            if os.path.isdir(d) and not os.listdir(d): os.rmdir(d)
-            else: break
-        except OSError:
-            break
-        d = os.path.dirname(d)
-
-def muta_in_gata(surse, sku, folder_poze=None):
-    """Muta pozele originale ale produsului in _GATA, pastrand structura de foldere.
-    Daca produsul are folderul lui (ex. POZE/Clapari/25CC47), se muta tot folderul."""
-    fp = folder_poze or CFG.get("folder_poze") or ""
-    surse = [p for p in surse if p and os.path.exists(p)]
-    if not fp or not surse: return None
-    fp = os.path.abspath(fp); gata = os.path.join(fp, FOLDER_GATA)
-    with _LOCK:
-        d = os.path.dirname(os.path.abspath(surse[0]))
-        if not d.startswith(fp + os.sep) and d != fp: return None
-        if os.path.commonpath([d, gata]) == gata: return None
-        rel = os.path.relpath(d, fp)
-        propriu = (d != fp and all(os.path.dirname(os.path.abspath(p)) == d for p in surse)
-                   and _norm(os.path.basename(d)).startswith(_norm(cod_scurt(sku))))
-        if propriu:
-            altele = [f for f in os.listdir(d) if os.path.splitext(f)[1].lower() in EXT_POZE
-                      and os.path.join(d, f) not in {os.path.abspath(p) for p in surse}]
-            if altele: propriu = False                    # in folder sunt si pozele altui produs
-        if propriu:
-            dst = os.path.join(gata, rel)
-            if os.path.isdir(dst):
-                for f in os.listdir(d):
-                    t = os.path.join(dst, f)
-                    if os.path.isdir(t): shutil.rmtree(t, ignore_errors=True)
-                    elif os.path.exists(t): os.remove(t)
-                    shutil.move(os.path.join(d, f), t)
-                shutil.rmtree(d, ignore_errors=True)
-            else:
-                os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.move(d, dst)
-            _sterge_goale_in_sus(os.path.dirname(d), fp)
-            return dst
-        dst = os.path.join(gata, rel) if rel != "." else gata
-        os.makedirs(dst, exist_ok=True)
-        for p in surse:
-            t = os.path.join(dst, os.path.basename(p))
-            if os.path.exists(t): os.remove(t)
-            shutil.move(p, t)
-        _sterge_goale_in_sus(d, fp)
-        return dst
 
 # ---------------- alte surse de poze (doar citire)
 MIN_POZE = 3
@@ -1546,74 +1664,46 @@ def scaneaza_surse(surse=None):
         if not sursa or not os.path.isdir(sursa): continue
         try:
             g, _ = gaseste_poze(sursa, None)
-            rez.append((sursa, {k: [v["poze"][i] for i in sorted(v["poze"])] for k, v in g.items()}))
+            rez.append((sursa, {k: [v["poze"][i] for i in sorted(v["poze"])] for k, v in g.items() if v["poze"]}))
         except Exception as e:
             print("Sursa", sursa, e)
     return rez
 
 def plan_surse(grupuri, surse_scanate):
-    """Produsele cu sub 3 poze: prima sursa care are cel putin 3 poze pentru acelasi cod.
-    {sku: (folder_sursa, [poze])}"""
+    """Pozele din folderul principal (CRM) au prioritate cand sunt cel putin 3. Altfel: prima sursa cu cel putin 3;
+    daca nicio sursa nu are 3, setul cel mai mare (fara amestec). {sku: (folder_sursa, [poze])}"""
     plan = {}
     for sku, g in grupuri.items():
-        if len(g.get("poze") or {}) >= MIN_POZE: continue
+        n0 = len(g.get("poze") or {})
+        if n0 >= MIN_POZE: continue
+        best = None
         for sursa, idx in surse_scanate:
-            p = idx.get(sku)
-            if p and len(p) >= MIN_POZE:
-                plan[sku] = (sursa, p); break
+            p = idx.get(sku) or idx.get(cod_scurt(sku))       # 25B5-27 ia si pozele vechi „25B5” (fara marime)
+            if not p: continue
+            if len(p) >= MIN_POZE: best = (sursa, p); break
+            if len(p) > n0 and (best is None or len(p) > len(best[1])): best = (sursa, p)
+        if best: plan[sku] = best
     return plan
 
-def aplica_surse(plan, grupuri, folder_poze=None):
-    """Pozele vechi ale produsului se muta in _GATA/_INLOCUITE/<cod>; setul din sursa se copiaza
-    in folderul de lucru, in folderul produsului. Sursele raman neatinse."""
-    fp = os.path.abspath(folder_poze or CFG.get("folder_poze") or "")
-    if not fp: return 0
-    n = 0
-    for sku, (sursa, poze) in plan.items():
-        g = grupuri.get(sku) or {}
-        vechi = [g["poze"][k] for k in sorted(g.get("poze") or {})]
-        if vechi:
-            d = os.path.dirname(os.path.abspath(vechi[0]))
-            propriu = d != fp and _norm(os.path.basename(d)).startswith(_norm(cod_scurt(sku)))
-            dest = d if propriu else os.path.join(fp, g.get("rel") or "", sku)
-        else:
-            dest = os.path.join(fp, g.get("rel") or "", sku)
-        if vechi:
-            arh = os.path.join(fp, FOLDER_GATA, "_INLOCUITE", sku); os.makedirs(arh, exist_ok=True)
-            for p in vechi:
-                if os.path.exists(p):
-                    t = os.path.join(arh, os.path.basename(p))
-                    if os.path.exists(t): os.remove(t)
-                    shutil.move(p, t)
-        os.makedirs(dest, exist_ok=True)
-        for i, p in enumerate(poze):
-            nume = os.path.basename(p)
-            # numele cu cod raman; cele fara cod primesc codul ca sa fie recunoscute in folderul produsului
-            if not _norm(nume).startswith(_norm(cod_scurt(sku))):
-                nume = f"{sku}.{i}{os.path.splitext(p)[1].lower()}" if i else f"{sku}{os.path.splitext(p)[1].lower()}"
-            t = os.path.join(dest, nume)
-            if os.path.exists(t): t = os.path.join(dest, f"{os.path.splitext(nume)[0]}_{i}{os.path.splitext(nume)[1]}")
-            shutil.copy2(p, t)
-        n += 1
-    return n
+def grup_din_sursa(g, sursa, poze):
+    """Grupul produsului cu pozele citite direct din sursa (nimic nu se copiaza in folderul cu poze)."""
+    g2 = dict(g); g2["poze"] = {i: p for i, p in enumerate(poze)}; g2["auto"] = True
+    g2["din_sursa"] = os.path.basename(os.path.normpath(sursa)); g2.pop("gol", None)
+    return g2
 
-def cauta_in_gata(folder_poze=None):
-    """Codurile produselor care au deja poze in _GATA (procesate inainte)."""
-    g = folder_gata(folder_poze)
-    if not g or not os.path.isdir(g): return {}
-    rez = {}
-    for p in glob.glob(os.path.join(g, "**", "*"), recursive=True):
-        if os.path.splitext(p)[1].lower() not in EXT_POZE: continue
-        stem = os.path.splitext(os.path.basename(p))[0].upper().replace(" ", "")
-        fold = os.path.basename(os.path.dirname(p)).upper().replace(" ", "")
-        sku, _ = citeste_nume(stem, fold)
-        if sku:
-            t = os.path.getmtime(p)
-            if t > rez.get(sku, 0): rez[sku] = t
-    return rez
+def aplica_plan(plan, grupuri):
+    for sku, (sursa, p) in plan.items():
+        if sku in grupuri: grupuri[sku] = grup_din_sursa(grupuri[sku], sursa, p)
+    return grupuri
 
 def reia_de_la_zero(iesire):
-    """Sterge istoricul si tot ce asteapta la „De aprobat”. Pozele din PROCESAT si _GATA raman."""
+    """Toate produsele devin „de procesat” (se refac la urmatorul „Procesează”); lista „De aprobat” se goleste.
+    Pozele din PROCESAT raman pana sunt inlocuite de cele noi."""
+    CFG["reia_de_la"] = time.time()
+    try:
+        c = incarca_setari(); c["reia_de_la"] = CFG["reia_de_la"]; salveaza_setari(c)
+    except Exception as e:
+        print("Setari", e)
     with _LOCK:
         v = os.path.join(iesire, FOLDER_VERIFICARE)
         if os.path.isdir(v): shutil.rmtree(v, ignore_errors=True)
@@ -1647,11 +1737,10 @@ def sincronizeaza_copii(iesire, grupuri, gresite, folder_poze):
     if not CFG.get("copie_completa", True) or not iesire: return 0
     n = 0; cat = _catalog_rapid()
     for sku, g in list(grupuri.items()):
-        if motiv_sarit(sku, din_catalog(cat, sku)):          # bete, casti…: pozele merg neschimbate in PROCESAT
+        if motiv_sarit(sku, din_catalog(cat, sku)) and g.get("poze") and \
+                stare_produs(iesire, g["rel"], sku, g["poze"]) == "nou":      # bete, casti…: neschimbate in PROCESAT
             try:
                 copiaza_original(iesire, sku, g); n += 1
-                muta_in_gata([g["poze"][k] for k in sorted(g["poze"])], sku, folder_poze)
-                grupuri.pop(sku, None)
             except Exception as e: print("Copiere", sku, e)
     return n
 
@@ -1679,12 +1768,11 @@ def verifica(grupuri, catalog, gresite=()):
         if lipsa: rez["poze_lipsa"].append((sku, "Lipsește: " + ", ".join(f"{sku}.jpg" if i == 0 else f"{sku}.{i}.jpg" for i in lipsa)))
     return rez
 
-def raport_inainte(grupuri, catalog, gresite=(), folder_poze=None, cu_poze=True, progres=None, plan=None):
+def raport_inainte(grupuri, catalog, gresite=(), folder_poze=None, cu_poze=True, progres=None, plan=None, iesire_raport=None):
     """Ce gaseste programul in folderele cu poze si in catalog, inainte de procesare.
     Intoarce {"rezumat": {...}, "randuri": [(nivel, tip, cod, mesaj), ...]}
     nivel: "rosu" = nu se poate procesa, "portocaliu" = se proceseaza cu observatii, "gri" = informativ."""
     R = []; ok = set(); probleme = set(); copiate = set()
-    gata = cauta_in_gata(folder_poze)
     inf = info_catalog()
     if not inf:
         R.append(("portocaliu", "Catalog", "", "Nu e încărcat niciun catalog: burtierele vor avea doar codul"))
@@ -1722,15 +1810,18 @@ def raport_inainte(grupuri, catalog, gresite=(), folder_poze=None, cu_poze=True,
                                                          f"codul arată {NUME_CATEGORII.get(cp, cp)}"))
             if stoc(r) == 0: R.append(("gri", "Stoc 0", sku, "stoc 0 în catalog – se procesează oricum"))
         poze = g["poze"]
+        if os.path.isdir(dest_final(iesire_raport, g["rel"], sku)) if iesire_raport else False:
+            R.append(("gri", "Refacere", sku, "are deja poze în PROCESAT, dar pozele originale sunt mai noi – se reface"))
         if plan and sku in plan:
             sursa, lst_ = plan[sku]
-            R.append(("gri", "Poze din sursă", sku, f"avea {len(poze)} {'poză' if len(poze) == 1 else 'poze'}; le înlocuiesc cu cele {len(lst_)} din "
-                      f"{os.path.basename(os.path.normpath(sursa))} (cele vechi merg în _GATA/_INLOCUITE)"))
-            if sku in gata:
-                R.append(("gri", "Refacere", sku, "a mai fost procesat – se va reface"))
+            R.append(("portocaliu", "Poze din sursă", sku, f"folderul principal are {len(poze)} {'poză' if len(poze) == 1 else 'poze'}; "
+                      f"folosesc {len(lst_)} din {os.path.basename(os.path.normpath(sursa))} – verifică la „De aprobat”"))
             ok.add(sku); continue
+        if g.get("gol") and not poze:
+            R.append(("rosu", "Folder gol", sku, "folderul nu are poze și nu am găsit poze nici în celelalte surse" if CFG.get("surse_poze")
+                      else "folderul nu are poze (adaugă poze sau o sursă de poze în Setări)")); probleme.add(sku); continue
         if len(poze) < MIN_POZE and (CFG.get("surse_poze") or []):
-            R.append(("portocaliu", "Poze puține", sku, f"are {len(poze)} {'poză' if len(poze) == 1 else 'poze'}; nu am găsit cel puțin {MIN_POZE} în celelalte surse – "
+            R.append(("portocaliu", "Poze puține", sku, f"are {len(poze)} {'poză' if len(poze) == 1 else 'poze'}; nici în celelalte surse nu sunt mai multe – "
                       "se procesează cu ce are"))
         if g.get("auto") or stil_crm(sku):
             nec = 1 if cat_ == "schiuri" else 3
@@ -1749,9 +1840,6 @@ def raport_inainte(grupuri, catalog, gresite=(), folder_poze=None, cu_poze=True,
                 for n_ in avertizari_poze(poze): R.append(("portocaliu", "Calitate poze", sku, n_))
             except Exception:
                 pass
-        if sku in gata:
-            R.append(("gri", "Refacere", sku, "a mai fost procesat (" + datetime.datetime.fromtimestamp(gata[sku]).strftime("%d.%m.%Y") +
-                      ") – se va reface"))
         (probleme if greu else ok).add(sku)
     ordine = {"rosu": 0, "portocaliu": 1, "gri": 2}
     R.sort(key=lambda x: (ordine[x[0]], x[1], cheie_sku(x[2]) if x[2] else ("",)))
@@ -1965,11 +2053,13 @@ def proceseaza_produs(sku, grup, catalog, optiuni=None):
     text, L = text_banda(cat_, r, sku)
     if o.get("text"): text = o["text"]
     if o.get("lungime"): L = float(o["lungime"])
-    note = [] if r else ["Lipsă în catalog: banda conține doar SKU-ul"]
+    note = [] if r else (["Lipsă în catalog: banda conține codul și mărimea din cod"] if text != sku
+                         else ["Lipsă în catalog: banda conține doar SKU-ul"])
     if r and not o.get("text"):
         note += [p for p in verifica_inregistrare(sku, r) if not p.startswith("Lungime necitită") or not o.get("lungime")]
     info = {"text": text, "lungime": L}
     ctx_nou()
+    if grup.get("din_sursa"): note.append(f"Poze din {grup['din_sursa']} (nu din folderul principal) – verifică că e același produs")
     note += avertizari_poze(grup["poze"])
     note += verifica_cod_bare(sku, grup["poze"])
     poze, roluri, crm = poze_pentru_procesare(sku, cat_, grup)
@@ -2119,10 +2209,6 @@ def _aproba(iesire, rel, sku):
     idx[sku] = {"rel": rel, "sursa": "colaj", "fisiere": info.get("fisiere") or [], "categorie": info.get("categorie"),
                 "text": info.get("text"), "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), "predat": False}
     scrie_index(iesire, idx)
-    try:
-        muta_in_gata(info.get("surse") or [], sku)
-    except Exception as e:
-        print("Mutare in _GATA", sku, e)
     try: scrie_lista_zilei(iesire)
     except Exception as e: print("Lista site", e)
     return dest_final(iesire, rel, sku)
@@ -2200,7 +2286,11 @@ def scrie_lista_zilei(iesire):
 def produse_fara_poze(catalog, grupuri):
     """Produsele din catalog (procesabile, cu stoc) care nu au niciun folder / nicio poza."""
     grupuri = dict(grupuri)
-    for k in cauta_in_gata(): grupuri.setdefault(k, {})            # pozele din _GATA conteaza
+    try:
+        for _, idx in scaneaza_surse():                           # pozele din celelalte surse conteaza
+            for k in idx: grupuri.setdefault(k, {})
+    except Exception as e:
+        print("Surse", e)
     lst = []; scurte = {cod_scurt(k) for k in grupuri}       # 26B1 are poze daca exista folderul 26B1-265
     for sku, r in catalog.items():
         if sku in grupuri or not SKU_RE.match(sku or ""): continue
@@ -2285,16 +2375,18 @@ def main():
     if not os.path.isdir(poze_dir):
         print("Folderul cu poze nu există:", poze_dir); return 1
     catalog = incarca_catalog(); migreaza_structura(iesire); curata_neterminate(iesire); grupuri, gresite = gaseste_poze(poze_dir, iesire)
+    restaureaza_gata(poze_dir)
+    grupuri, gresite = gaseste_poze(poze_dir, iesire)
     plan = plan_surse(grupuri, scaneaza_surse())
     if plan:
-        print("Poze aduse din alte surse:", ", ".join(f"{k} ({os.path.basename(v[0])})" for k, v in plan.items()))
-        aplica_surse(plan, grupuri, poze_dir); grupuri, gresite = gaseste_poze(poze_dir, iesire)
+        print("Poze din alte surse:", ", ".join(f"{k} ({os.path.basename(v[0])})" for k, v in plan.items()))
+        aplica_plan(plan, grupuri)
     doar = [a.upper() for a in args]
     if doar: grupuri = {k: v for k, v in grupuri.items() if k in doar}
     rezultate = []
     for i, sku in enumerate(sorted(grupuri, key=cheie_sku), 1):
         g = grupuri[sku]
-        if not doar and stare_produs(iesire, g["rel"], sku) != "nou": continue
+        if not doar and stare_produs(iesire, g["rel"], sku, g["poze"]) != "nou": continue
         mt = motiv_sarit(sku, din_catalog(catalog, sku))
         if mt:
             print(f"[{i}] {sku:<10} SĂRIT: {mt}"); continue

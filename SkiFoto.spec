@@ -8,7 +8,7 @@ from PyInstaller.utils.hooks import collect_all
 MAC = sys.platform == "darwin"
 datas = [("models/isnet-general-use.onnx", "models"), ("ai/realesr-general-x4v3.onnx", "models"), ("skifoto.ico", ".")]
 binaries = []
-hiddenimports = ["build_info", "skifoto_motor", "openpyxl", "PIL.ImageTk", "zxingcpp"]
+hiddenimports = ["build_info", "skifoto_motor", "openpyxl", "PIL.ImageTk", "zxingcpp", "certifi"]
 for pachet in ("tkinterdnd2", "onnxruntime", "pillow_heif") + (() if MAC else ("winotify",)):
     try:
         d, b, h = collect_all(pachet)
