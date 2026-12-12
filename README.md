@@ -33,6 +33,35 @@ Modelul AI de decupare (`isnet-general-use`, 180 MB) se descarcă automat la con
   - Categoria se ia din coloana „Categorie”. Se sar automat: stoc 0, bețe, căști, mănuși, ciorapi, rachete.
   - Schiuri: programul alege singur poza cu perechea întreagă. Clăpari/boots: -1 lateral, -2 față, -3 spate. Snowboard: -3 placa întreagă, -1 nose, -2 legături.
 
+## Noutăți în 2.2.6
+
+**Siguranță și ordine**
+- **Verificarea finală**, automată după fiecare procesare și oricând din butonul **🔍 Verifică tot**. Compară folderul cu poze cu PROCESAT, produs cu produs: poze lipsă, numărul și ordinea pozelor, fișiere stricate, mărimea de pe burtieră față de cod, aceleași poze la produse diferite și pozele procesate față de originale (după culori).
+  - **probleme grave** → produsul iese din PROCESAT și așteaptă la „De aprobat”;
+  - **probleme mărunte** → rămâne în PROCESAT și se reface singur la următorul „Procesează”;
+  - **orfanii** (produse care nu mai există în folderul cu poze) și fișierele străine → `_DE_STERS` (nu se șterge nimic).
+  - Rezultatul e în raportul HTML și în `VERIFICARE_<data>.xlsx`.
+- **Evidența procesărilor**: programul ține minte din ce poze originale a făcut fiecare produs. Știe exact ce e de procesat; raportul de dinainte arată **de ce** se procesează fiecare produs.
+- **🔁 Reia doar erorile**: procesează doar produsele care au căzut data trecută.
+- **Protecție la „Rezultate”**: dacă alegi chiar folderul PROCESAT, programul folosește folderul de deasupra și te anunță.
+- **Blocare**: Mac-ul și PC-ul nu pot procesa deodată aceleași foldere.
+- Reparată eroarea „No such file … .tmp” la procesarea în paralel cu aprobare automată.
+
+**Poze**
+- **Boots cu colaj V1**, ca la clăpari: partea de sus cu rotița BOA, panoul lateral, vârful, călcâiul.
+- **Lupă pe mărime** la clăpari și boots, unde o găsește (la boots: mărimea tipărită pe botoș, din poza din spate).
+- **Ordinea nouă** la clăpari și boots: laterală, colaj, față, spate. Clăparii și boots-urile procesate înainte se refac automat o dată.
+- **Doar 3 seturi**: SITE, FARA_TEXT (eBay, Google Shopping, Campsider), WEBP. Folderele vechi GOOGLE, INSTAGRAM, TIKTOK se mută în `_DE_STERS`.
+- **Setări → Aspect (culori)**: automat după produs (implicit) sau personalizat (burtieră, lupe și linii, text), cu **Previzualizare**.
+- Mai puține alarme false: codurile de bare ale producătorului sunt ignorate; „pare de la alt produs”, pozele duble (a doua se sare) și lipsa pozei cu legăturile sunt doar note în raport.
+
+**Viteză și comoditate**
+- Nucleele procesorului sunt împărțite corect între produsele procesate deodată.
+- Pe Mac: calculatorul nu adoarme și programul nu e frânat cât timp procesează (chiar cu ecranul stins).
+- Timp rămas și ora estimată de terminare pe ecranul de progres; timpul pe produs în raport.
+- **Actualizare automată la pornire** (se poate opri din Setări → avansate).
+- Test complet pe GitHub înainte de fiecare versiune: dacă 4 produse de test nu ies corect, versiunea nu se publică.
+
 ## Noutăți în 2.2.5
 
 - **Poze identice la mai multe mărimi** (ex. 25B1-24 … 25B1-30, cu aceleași poze): decupajul cu AI se face o singură dată și se refolosește; fiecare mărime primește totuși pozele ei în PROCESAT, cu mărimea ei pe burtieră. Produsele următoare se fac de aproape 2 ori mai repede.

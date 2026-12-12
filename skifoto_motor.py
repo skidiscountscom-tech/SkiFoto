@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 SkiFoto - motorul de procesare a pozelor (folosit de fereastra SkiFoto si din linia de comanda)
-Versiune 2.2.5 (2026-12-09) – folderul cu poze e doar citit
+Versiune 2.2.6 (2026-12-12) – verificarea finală, boots V1, seturi mai puține
 
 Categorii (dupa prefixul din SKU):
   SCHIURI          SA SF SFS SFR SC SCF SCR ST SN   1 poza  -> 7 poze
@@ -54,7 +54,7 @@ def context_ssl():
     except Exception:
         return ssl.create_default_context()              # indexul si mutarile de foldere: un singur fir odata
 
-VERSIUNE = "2.2.5"
+VERSIUNE = "2.2.6"
 
 # ============================================================ FOLDERE SI SETARI
 def folder_date():
@@ -82,7 +82,7 @@ SETARI_IMPLICITE = {
     "tinta_kb": 300,               # marimea tinta a unei poze pentru site
     "claritate": "normala",        # normala / puternica
     "set_fara_banda": True,
-    "set_social": True,            # SOCIAL/INSTAGRAM si SOCIAL/TIKTOK
+    "set_social": False,           # 2.2.6: pozele pentru retele le face programul de postari, din SITE
     "aprobare": "avertizari",      # avertizari = doar cele cu ⚠ asteapta; toate = toate asteapta; niciuna = direct
     "copie_completa": True,        # PROCESAT contine si produsele sarite (pozele originale)
     "uniformizare": "burtiera",    # burtiera = burtiera pe toate pozele; spatiu = acelasi loc liber, fara burtiera
@@ -97,9 +97,13 @@ SETARI_IMPLICITE = {
     "github_repo": "",
     "sari_stoc_zero": False,       # 2.2.2: si produsele cu stoc 0 se proceseaza
     "text_social": "SCHIURIDEVANZARE.RO",  # textul de jos de pe pozele pentru Instagram / TikTok
-    "set_google": True,            # GOOGLE: prima poza, curata
+    "set_google": False,           # 2.2.6: Google foloseste FARA_TEXT (curate)
     "set_webp": True,              # PROCESAT_WEBP: pozele pentru site in format WebP
     "procesari_paralele": 0,       # 0 = automat dupa procesor
+    "culori_mod": "automat",       # automat = dupa produs; personalizat = culorile de mai jos
+    "culoare_banda": "", "culoare_rame": "", "culoare_text": "",
+    "actualizare_automata": True,  # la pornire, versiunea noua de pe GitHub se instaleaza singura
+    "verificare_vizuala": True,    # verificarea finala compara pozele procesate cu originalele
     "versiune_setari": 222,
     "prefixe": {"schiuri": ["SA", "SF", "SFS", "SFR", "SC", "SCF", "SCR", "ST", "SN", "S"],
                 "clapari": ["CA", "CC", "CT", "CN", "C"],
@@ -137,6 +141,10 @@ def incarca_setari():
     if int(cfg.get("versiune_setari") or 0) < 222:          # 2.2.2: fara istoric, stoc 0 procesat
         cfg["sari_stoc_zero"] = False
         cfg["versiune_setari"] = 222
+    if int(cfg.get("versiune_setari") or 0) < 226:          # 2.2.6: doar SITE, FARA_TEXT, WEBP
+        cfg["set_google"] = False; cfg["set_social"] = False
+        cfg["versiune_setari"] = 226
+    cfg["folder_rezultate"] = rezultate_corectat(cfg.get("folder_rezultate"))
     # prefixele noi adaugate in versiuni noi ajung si la cei cu setari vechi
     for cat, lst in SETARI_IMPLICITE["prefixe"].items():
         for pr in lst:
@@ -148,10 +156,21 @@ def salveaza_setari(cfg):
     with open(cale_setari(), "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 
+def rezultate_corectat(p):
+    """Protectie: daca la „Rezultate” s-a ales chiar folderul PROCESAT (sau unul care contine SITE / FARA_TEXT),
+    rezultatele ar ajunge in PROCESAT/PROCESAT. Se foloseste folderul de deasupra."""
+    if not p: return p
+    q = os.path.normpath(p)
+    for _ in range(2):
+        if os.path.basename(q).upper() == "PROCESAT" or os.path.isdir(os.path.join(q, "SITE")) \
+                or os.path.isdir(os.path.join(q, "FARA_TEXT")):
+            q = os.path.dirname(q)
+    return q
+
 def folder_rezultate(cfg):
     """Folderul in care se fac PROCESAT, PROCESAT_FARA_TEXT, SOCIAL: implicit langa folderul cu poze."""
     if cfg.get("folder_rezultate"):
-        return cfg["folder_rezultate"]
+        return rezultate_corectat(cfg["folder_rezultate"])
     if cfg.get("folder_poze"):
         return os.path.dirname(os.path.normpath(cfg["folder_poze"]))
     return ""
@@ -194,6 +213,22 @@ def descarca_model(progres=None):
     os.replace(tmp, dest)
     return dest
 
+def paralele():
+    """Cate produse se proceseaza deodata (0 in Setari = automat dupa procesor)."""
+    p = int(CFG.get("procesari_paralele") or 0)
+    return p if p > 0 else max(1, min(3, (os.cpu_count() or 2) // 4))
+
+def fire_ai():
+    """Nucleele impartite corect: fiecare produs procesat deodata primeste partea lui, nu toate nucleele."""
+    return max(1, (os.cpu_count() or 2) // paralele())
+
+def _optiuni_ai(ort):
+    o = ort.SessionOptions(); o.log_severity_level = 3
+    o.intra_op_num_threads = fire_ai(); o.inter_op_num_threads = 1
+    try: cv2.setNumThreads(fire_ai())
+    except Exception: pass
+    return o
+
 _SESS = None
 def sesiune_ai():
     global _SESS
@@ -202,9 +237,7 @@ def sesiune_ai():
        if _SESS is None:
         import onnxruntime as ort
         p = cale_model() or descarca_model()
-        opt = ort.SessionOptions()
-        opt.log_severity_level = 3
-        _SESS = ort.InferenceSession(p, sess_options=opt, providers=["CPUExecutionProvider"])
+        _SESS = ort.InferenceSession(p, sess_options=_optiuni_ai(ort), providers=["CPUExecutionProvider"])
     return _SESS
 
 def masca_ai(rgb):
@@ -392,8 +425,7 @@ def mareste_ai(rgb):
         with _LOCK:
             if _SESS_MARIRE is None:
                 import onnxruntime as ort
-                o = ort.SessionOptions(); o.log_severity_level = 3
-                _SESS_MARIRE = ort.InferenceSession(p, sess_options=o, providers=["CPUExecutionProvider"])
+                _SESS_MARIRE = ort.InferenceSession(p, sess_options=_optiuni_ai(ort), providers=["CPUExecutionProvider"])
     a = np.asarray(rgb).astype(np.float32) / 255.0
     H, W = a.shape[:2]; T, P = 256, 12
     out = np.zeros((H * 2, W * 2, 3), np.float32)
@@ -458,6 +490,7 @@ def salveaza_jpg(im, cale, latura=None, tinta_kb=None, calitate=90, clar=True):
         b = io.BytesIO(); im.save(b, "JPEG", quality=q, optimize=True, progressive=True)
         date = b.getvalue()
         if not tinta_kb or len(date) <= tinta_kb * 1024: break
+    os.makedirs(os.path.dirname(cale) or ".", exist_ok=True)
     with open(cale, "wb") as f: f.write(date)
 
 def _font_potrivit(text, lat_max, marime, bold=True):
@@ -561,10 +594,26 @@ def font(marime, bold=True):
     _FONTURI[k] = f; return f
 
 BANDA_H = 130
+def _hex(t):
+    t = (t or "").strip().lstrip("#")
+    if len(t) != 6: return None
+    try: return tuple(int(t[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError: return None
+
+def culoare_banda(col):
+    """Culoarea burtierei: automat (dupa produs) sau cea aleasa in Setari → Aspect."""
+    return (_hex(CFG.get("culoare_banda")) if CFG.get("culori_mod") == "personalizat" else None) or col
+
+def culoare_rame(col):
+    """Culoarea ramelor lupelor si a liniilor: automat (ca burtiera) sau cea aleasa."""
+    return (_hex(CFG.get("culoare_rame")) if CFG.get("culori_mod") == "personalizat" else None) or culoare_banda(col)
+
 def deseneaza_banda(c, text, sku, col):
+    col = culoare_banda(col)
     d = ImageDraw.Draw(c); yb = S - M - BANDA_H
     d.rounded_rectangle((M, yb, S - M, S - M), radius=18, fill=col)
     lum = 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2]; tc = "white" if lum < 160 else (20, 20, 20)
+    if CFG.get("culori_mod") == "personalizat" and _hex(CFG.get("culoare_text")): tc = _hex(CFG.get("culoare_text"))
     f = font(58); mx = S - 2 * M - 300
     while d.textlength(text, font=f) > mx and f.size > 30: f = font(f.size - 2)
     d.text((M + 44, yb + BANDA_H // 2), text, font=f, fill=tc, anchor="lm")
@@ -791,10 +840,10 @@ def proceseaza_schiuri(sku, poze, info):
             z_ = z_.resize((sw_, lh), Image.LANCZOS).convert("RGB")
             rr = int(min(sw_, lh) * .12); mk = Image.new("L", (sw_, lh), 0)
             ImageDraw.Draw(mk).rounded_rectangle((0, 0, sw_ - 1, lh - 1), radius=rr, fill=255)
-            c.paste(z_, (x, y), mk); d.rounded_rectangle((x, y, x + sw_, y + lh), radius=rr, outline=COL, width=9)
+            c.paste(z_, (x, y), mk); d.rounded_rectangle((x, y, x + sw_, y + lh), radius=rr, outline=culoare_rame(COL), width=9)
             my = py0 + int(yc * sc); row = AP[int(np.clip(my - py0, 0, AP.shape[0] - 1))]; xs = np.nonzero(row)[0]
             ex = (px0 + xs.min() - 14) if side == "L" else (px0 + xs.max() + 14)
-            sageata(d, x + sw_ if side == "L" else x, int(np.clip(my, y + 50, y + lh - 50)), ex, my, COL)
+            sageata(d, x + sw_ if side == "L" else x, int(np.clip(my, y + 50, y + lh - 50)), ex, my, culoare_rame(COL))
         if cu_text: deseneaza_banda(c, text, sku, COL)
         return c
 
@@ -856,6 +905,13 @@ ZONE_CLAPARI_V1 = [((.35, .135, .92, .54), (.58, .305)),     # mansea + catarama
                    ((.13, .53, .63, .89), (.35, .68)),       # cataramele de pe picior
                    ((-.01, .80, .36, 1.01), (.10, .96)),     # varful talpii
                    ((.64, .80, 1.01, 1.01), (.82, .97))]     # calcaiul talpii
+
+# Boots: aceleasi 4 lupe ca la clapari (de sus in jos): partea de sus cu rotita BOA/siretul si botosul,
+# panoul lateral, varful, calcaiul
+ZONE_BOOTS_V1 = [((.27, .10, .90, .48), (.37, .34)),
+                 ((.40, .44, .95, .68), (.66, .55)),
+                 ((-.01, .62, .42, 1.01), (.14, .88)),
+                 ((.60, .64, 1.01, 1.01), (.86, .92))]
 
 def varf_in_dreapta(o):
     """Laterala claparului: varful (partea lunga si joasa) e in dreapta? Dupa forma conturului."""
@@ -934,6 +990,41 @@ def _linie(c, p, q, col):
     d.line([p, q], fill=col, width=6)
     d.ellipse((p[0] - r, p[1] - r, p[0] + r, p[1] + r), fill="white", outline=col, width=6)
 
+def gaseste_marime_tiparita(o):
+    """Boots: marimea tiparita cu alb pe botos (ex. „9.5 / 27.5”), in jumatatea de sus a pozei din spate.
+    Cauta cel putin 3 cifre albe, apropiate, pe material inchis. None daca nu o gaseste."""
+    a = np.asarray(o.convert("RGB")); al = np.asarray(o.getchannel("A")) > 40
+    H, W = al.shape; g = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
+    zona = np.zeros_like(al); zona[:int(H * .5)] = True
+    br = ((g > 185) & al & zona).astype(np.uint8)
+    n, lb, st, cen = cv2.connectedComponentsWithStats(br, 8)
+    cand = []
+    for i in range(1, n):
+        x, y, w, h, ar = st[i]
+        if not (0.012 * H <= h <= 0.07 * H and 0.3 <= h / max(w, 1) <= 4.5 and ar >= 0.15 * w * h): continue
+        # context intunecat in jur (cifre albe pe material negru)
+        x0, y0, x1, y1 = max(x - w, 0), max(y - h // 2, 0), min(x + 2 * w, W), min(y + h + h // 2, H)
+        inel = g[y0:y1, x0:x1][(lb[y0:y1, x0:x1] != i) & al[y0:y1, x0:x1]]
+        if len(inel) < 20 or np.median(inel) > 95: continue
+        cand.append((x, y, w, h))
+    # grupuri: componente apropiate (cifre de pe aceeasi eticheta)
+    grup = []
+    for c in sorted(cand, key=lambda c: c[0]):
+        for gg in grup:
+            gx0 = min(t[0] for t in gg); gy0 = min(t[1] for t in gg); gx1 = max(t[0] + t[2] for t in gg); gy1 = max(t[1] + t[3] for t in gg)
+            hm = np.median([t[3] for t in gg])
+            if c[0] <= gx1 + 1.2 * hm and c[0] + c[2] >= gx0 - 1.2 * hm and c[1] <= gy1 + 1.6 * hm and c[1] + c[3] >= gy0 - 1.6 * hm \
+                    and 0.5 <= c[3] / hm <= 2:
+                gg.append(c); break
+        else:
+            grup.append([c])
+    grup = [gg for gg in grup if len(gg) >= 3]
+    if not grup: return None
+    gg = max(grup, key=lambda gg: (len(gg), -min(t[0] for t in gg)))
+    x0 = min(t[0] for t in gg); y0 = min(t[1] for t in gg); x1 = max(t[0] + t[2] for t in gg); y1 = max(t[1] + t[3] for t in gg)
+    if (x1 - x0) > 0.4 * W or (y1 - y0) > 0.25 * H: return None
+    return (int(x0), int(y0), int(x1), int(y1))
+
 def proceseaza_incaltaminte(sku, poze, info, zone, varf_dreapta=None, inverseaza_fata_spate=False):
     raport = []
     if poze.get(0) is None: return None, ["Lipsă poza laterală (SKU.jpg)"]
@@ -948,8 +1039,6 @@ def proceseaza_incaltaminte(sku, poze, info, zone, varf_dreapta=None, inverseaza
         return (indreapta_talpa(o) if drept else o), m
     lat, m_lat = taie(poze[0]); COL = culoare_dominanta(lat); text = info.get("text")
     if varf_dreapta is None: varf_dreapta = varf_in_dreapta(lat)        # nebifat in „Refă”: il recunoaste singur
-    if varf_dreapta and not clapari:     # boots: zonele lupelor se oglindesc, produsul ramane neintors
-        zone = [(n, 1 - fx, fy, fw) for n, fx, fy, fw in zone]
     bw, bh = lat.size
     ordine = ((1, "spate"), (2, "față")) if inverseaza_fata_spate else ((2, "spate"), (1, "față"))
     alte = {}
@@ -958,9 +1047,10 @@ def proceseaza_incaltaminte(sku, poze, info, zone, varf_dreapta=None, inverseaza
             raport.append(f"Lipsă poza {nume} (SKU.{idx}.jpg)"); continue
         alte[nume] = taie(poze[idx])
     eticheta = None
-    if clapari and "spate" in alte:
+    if "spate" in alte:                       # lupa pe marime (clapari si boots), daca o gasesc in poza din spate
         try:
             bx = gaseste_eticheta_marime(alte["spate"][0])
+            if not bx and not clapari: bx = gaseste_marime_tiparita(alte["spate"][0])
             if bx:
                 x0, y0, x1, y1 = bx; pw, ph = (x1 - x0) * .35, (y1 - y0) * .35
                 eticheta = (x0 - pw, y0 - ph, x1 + pw, y1 + ph)
@@ -977,10 +1067,10 @@ def proceseaza_incaltaminte(sku, poze, info, zone, varf_dreapta=None, inverseaza
         return c
 
     def lupe_v1(cu_text):
-        """Colajul V1: claparul mare in stanga, lupele una sub alta in dreapta, fara texte."""
+        """Colajul V1: produsul mare in stanga, lupele una sub alta in dreapta, fara texte."""
         Hc = inaltime_utila(cu_text); c = Image.new("RGB", (S, S), "white")
-        src = _pe_alb(lat); zz = []
-        for (x0, y0, x1, y1), (ax, ay) in ZONE_CLAPARI_V1:
+        src = _pe_alb(lat); zz = []; COLR = culoare_rame(COL)
+        for (x0, y0, x1, y1), (ax, ay) in (ZONE_CLAPARI_V1 if clapari else ZONE_BOOTS_V1):
             if varf_dreapta: x0, x1, ax = 1 - x1, 1 - x0, 1 - ax
             zz.append(((x0 * bw, y0 * bh, x1 * bw, y1 * bh), (ax, ay)))
         n = len(zz) + (1 if eticheta else 0); g = G + 6
@@ -991,34 +1081,11 @@ def proceseaza_incaltaminte(sku, poze, info, zone, varf_dreapta=None, inverseaza
         umbra(c, bx0 + int(B.width * .06), bx0 + int(B.width * .94), by0 + B.height); c.paste(B, (bx0, by0), B)
         for i, (box, (ax, ay)) in enumerate(zz):
             y = M + i * (lh + g)
-            _lupa(c, _decupeaza_zona(src, box, lw, lh), lx, y, lw, lh, COL)
-            _linie(c, (bx0 + int(ax * B.width), by0 + int(ay * B.height)), (lx, y + lh // 2), COL)
+            _lupa(c, _decupeaza_zona(src, box, lw, lh), lx, y, lw, lh, COLR)
+            _linie(c, (bx0 + int(ax * B.width), by0 + int(ay * B.height)), (lx, y + lh // 2), COLR)
         if eticheta:
             y = M + len(zz) * (lh + g)
-            _lupa(c, _decupeaza_zona(_pe_alb(alte["spate"][0]), eticheta, lw, lh), lx, y, lw, lh, COL)
-        if cu_text: deseneaza_banda(c, text, sku, COL)
-        return c
-
-    def lupe_vechi(cu_text):
-        Hc = inaltime_utila(cu_text); lw = int((S - 2 * M) * 0.58)
-        sc = min((lw - 40) / bw, Hc * 0.98 / bh); B = lat.resize((int(bw * sc), int(bh * sc)), Image.LANCZOS)
-        c = Image.new("RGB", (S, S), "white"); d = ImageDraw.Draw(c)
-        bx0 = M + (lw - B.width) // 2; by0 = M + (Hc - B.height) // 2
-        n = len(zone); rx = M + lw + 70; rw = S - M - rx; rh = (Hc - (n - 1) * G) // n
-        AB = np.array(B.getchannel("A")) > 40
-        for i, (_, fx, fy, fw) in enumerate(zone):
-            y = M + i * (rh + G); zw = fw * bw; zh = zw * rh / rw
-            cx = np.clip(fx * bw, zw / 2, bw - zw / 2); cy = np.clip(fy * bh, zh / 2, bh - zh / 2)
-            box = (int(cx - zw / 2), int(cy - zh / 2), int(cx + zw / 2), int(cy + zh / 2))
-            z_ = Image.new("RGBA", (box[2] - box[0], box[3] - box[1]), PANEL + (255,)); z_.alpha_composite(lat.crop(box))
-            z_ = z_.resize((rw, rh), Image.LANCZOS).convert("RGB")
-            rr = int(min(rw, rh) * .12); mk = Image.new("L", (rw, rh), 0)
-            ImageDraw.Draw(mk).rounded_rectangle((0, 0, rw - 1, rh - 1), radius=rr, fill=255)
-            c.paste(z_, (rx, y), mk); d.rounded_rectangle((rx, y, rx + rw, y + rh), radius=rr, outline=COL, width=9)
-            ty = by0 + int(fy * bh * sc); row = AB[int(np.clip(ty - by0, 0, AB.shape[0] - 1))]; xs = np.nonzero(row)[0]
-            tx = bx0 + (xs.max() + 14 if len(xs) else B.width)
-            sageata(d, rx, int(np.clip(ty, y + 40, y + rh - 40)), tx, ty, COL)
-        c.paste(B, (bx0, by0), B)
+            _lupa(c, _decupeaza_zona(_pe_alb(alte["spate"][0]), eticheta, lw, lh), lx, y, lw, lh, COLR)
         if cu_text: deseneaza_banda(c, text, sku, COL)
         return c
 
@@ -1029,18 +1096,18 @@ def proceseaza_incaltaminte(sku, poze, info, zone, varf_dreapta=None, inverseaza
             Hc = inaltime_utila(cu_text); s_ = min((S - 2 * M) * 0.94 / o.width, Hc * 0.94 / o.height)
             if "jos" in mg or "sus" in mg: s_ = min((S - 2 * M) * 0.97 / o.width, (Hc + M) / o.height)
             w_, h_ = int(S * .21), int(S * .15); x_, y_ = S - M - w_, M
-            _lupa(c, _decupeaza_zona(_pe_alb(o), eticheta, w_, h_), x_, y_, w_, h_, COL)
+            _lupa(c, _decupeaza_zona(_pe_alb(o), eticheta, w_, h_), x_, y_, w_, h_, culoare_rame(COL))
             ox = (S - int(o.width * s_)) // 2
             if "stanga" in mg and "dreapta" not in mg: ox = 0
             oy = M + (Hc - int(o.height * s_)) // 2 if not ("jos" in mg or "sus" in mg) else \
                 ((M + Hc - int(o.height * s_)) if "jos" in mg else 0)
             ex = ox + int((eticheta[0] + eticheta[2]) / 2 * s_); ey = oy + int((eticheta[1] + eticheta[3]) / 2 * s_)
-            _linie(c, (ex, ey), (x_, y_ + h_ // 2), COL)
+            _linie(c, (ex, ey), (x_, y_ + h_ // 2), culoare_rame(COL))
         return c
 
-    lupe = lupe_v1 if clapari else lupe_vechi
-    rez_cu = [principala(True), lupe(True)]; rez_fara = [principala(False), lupe(False)]
-    for _, nume in ordine:
+    # ordinea pozelor: laterala, colaj cu lupe, fata, spate (cu lupa pe marime)
+    rez_cu = [principala(True), lupe_v1(True)]; rez_fara = [principala(False), lupe_v1(False)]
+    for nume in ("față", "spate"):
         if nume in alte:
             rez_cu.append(spate_fata(nume, True)); rez_fara.append(spate_fata(nume, False))
     return (rez_cu, rez_fara), raport
@@ -1111,10 +1178,10 @@ def proceseaza_placi(sku, poze, info, roluri=None):
             z_ = z_.resize((sw_, lh), Image.LANCZOS).convert("RGB")
             rr = int(min(sw_, lh) * .12); mk = Image.new("L", (sw_, lh), 0)
             ImageDraw.Draw(mk).rounded_rectangle((0, 0, sw_ - 1, lh - 1), radius=rr, fill=255)
-            c.paste(z_, (x, y), mk); d.rounded_rectangle((x, y, x + sw_, y + lh), radius=rr, outline=COL, width=9)
+            c.paste(z_, (x, y), mk); d.rounded_rectangle((x, y, x + sw_, y + lh), radius=rr, outline=culoare_rame(COL), width=9)
             my = py0 + int(yc * scP); xs = np.nonzero(AP[int(np.clip(my - py0, 0, AP.shape[0] - 1))])[0]
             ex = (px0 + xs.min() - 14) if side == "L" else (px0 + xs.max() + 14)
-            sageata(d, x + sw_ if side == "L" else x, int(np.clip(my, y + 50, y + lh - 50)), ex, my, COL)
+            sageata(d, x + sw_ if side == "L" else x, int(np.clip(my, y + 50, y + lh - 50)), ex, my, culoare_rame(COL))
         if cu_text: deseneaza_banda(c, text, sku, COL)
         return c
 
@@ -1146,10 +1213,11 @@ def proceseaza_placi(sku, poze, info, roluri=None):
         if CFG.get("uniformizare", "burtiera") == "burtiera": cu.append(prim_plan(P("legaturi"), True))
         else: cu.append(prim_plan(P("legaturi"), False, rezerva=True))
         fara.append(prim_plan(P("legaturi"), False))
-    else: raport.append(f"Lipsă poza cu legăturile (SKU.{rl['legaturi']}.jpg)")
+    else: raport.append(f"{INFO}Lipsă poza cu legăturile (SKU.{rl['legaturi']}.jpg)")
     return (cu, fara), raport
 
 # ============================================================ CATALOG
+INFO = "ℹ "        # observatie doar pentru raport: produsul NU asteapta aprobarea din cauza ei
 # cod nou: 26SA1 ; cod vechi din CRM: S99-156, C2-270, 25B1-24, 26CS3-L (codul produsului + marimea)
 SKU_RE = re.compile(r"^(\d{2})?([A-Z]+)(\d+)(?:-([A-Z0-9]+))?$")
 
@@ -1563,9 +1631,6 @@ def destinatii(iesire, rel, sku):
     """subfolder din _IN_VERIFICARE -> folderul final."""
     return [("", dest_final(iesire, rel, sku)),
             ("FARA_TEXT", os.path.join(iesire, FOLDER_SITE_FT, rel, sku)),
-            ("INSTAGRAM", os.path.join(iesire, FOLDER_INSTAGRAM, rel, sku)),
-            ("TIKTOK", os.path.join(iesire, FOLDER_TIKTOK, rel, sku)),
-            ("GOOGLE", os.path.join(iesire, FOLDER_GOOGLE, rel, sku)),
             ("WEBP", os.path.join(iesire, FOLDER_WEBP, rel, sku))]
 
 # Indexul: ce produse au colaje, care sunt copii ale originalelor si ce s-a predat pentru site
@@ -1596,17 +1661,64 @@ def _mtime_max(fisiere):
         except OSError: pass
     return t
 
-def stare_produs(iesire, rel, sku, poze=None):
-    """„de aprobat” daca asteapta in _IN_VERIFICARE; „procesat” daca are deja poze in PROCESAT/SITE, mai noi decat
-    pozele originale si decat ultimul „Reia tot de la zero”; altfel „nou” (si cand pozele originale s-au schimbat)."""
-    if os.path.isdir(dest_verificare(iesire, rel, sku)): return "de aprobat"
+def semnatura(poze):
+    """Amprenta pozelor originale: nume, marime, data. Se schimba cand pui, scoti sau inlocuiesti o poza."""
+    lst = poze.values() if isinstance(poze, dict) else (poze or [])
+    out = []
+    for p in lst:
+        try: st = os.stat(p); out.append([os.path.basename(p), st.st_size, int(st.st_mtime)])
+        except OSError: out.append([os.path.basename(p), -1, 0])
+    return sorted(out)
+
+def motiv_produs(iesire, rel, sku, poze=None):
+    """(stare, motiv). stare: „de aprobat” / „procesat” / „nou”. motiv (pentru „nou”): de ce se proceseaza."""
+    if os.path.isdir(dest_verificare(iesire, rel, sku)): return "de aprobat", ""
     d = dest_final(iesire, rel, sku)
-    if os.path.isdir(d):
-        rez = [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(".jpg")]
-        t = _mtime_max(rez)
-        if rez and t >= float(CFG.get("reia_de_la") or 0) and t >= _mtime_max((poze or {}).values()):
-            return "procesat"
-    return "nou"
+    rez = [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(".jpg")] if os.path.isdir(d) else []
+    err = citeste_erori(iesire).get(sku)
+    if not rez:
+        if err: return "nou", f"a avut eroare data trecută: {err.get('mesaj', '')}"
+        return "nou", "produs nou (nu are încă poze în PROCESAT)"
+    e = citeste_index(iesire).get(sku) or {}
+    if e.get("de_refacut"): return "nou", "verificarea finală a găsit: " + e["de_refacut"]
+    if (e.get("categorie") or categorie(sku)) in ("clapari", "boots") and e.get("sursa", "colaj") == "colaj" and not e.get("versiune"):
+        return "nou", "clăpari / boots: ordinea nouă a pozelor și lupele noi (2.2.6)"
+    if e.get("rel", rel) != rel: return "nou", "produsul a fost mutat în alt folder"
+    if e.get("crm") is not None and e.get("sursa") == "colaj":           # din 2.2.6: evidenta exacta
+        if float(e.get("ts") or 0) < float(CFG.get("reia_de_la") or 0): return "nou", "„Reia tot de la zero”"
+        if e["crm"] != semnatura(poze or {}) and not (not poze and not e["crm"]):
+            return "nou", "pozele originale s-au schimbat (adăugate, scoase sau înlocuite)"
+        return "procesat", ""
+    t = _mtime_max(rez)                                                  # produse procesate inainte de 2.2.6
+    if t < float(CFG.get("reia_de_la") or 0): return "nou", "„Reia tot de la zero”"
+    if t < _mtime_max((poze or {}).values()): return "nou", "pozele originale sunt mai noi decât cele procesate"
+    return "procesat", ""
+
+def stare_produs(iesire, rel, sku, poze=None):
+    """„de aprobat” daca asteapta in _IN_VERIFICARE; „procesat” daca e in PROCESAT si pozele originale sunt
+    aceleasi ca la procesare; altfel „nou”."""
+    return motiv_produs(iesire, rel, sku, poze)[0]
+
+# ---------------- erorile ultimei procesari (pentru „Reia doar erorile”)
+def _cale_erori(iesire): return os.path.join(iesire, FOLDER_SITE, ".skifoto_erori.json")
+def citeste_erori(iesire):
+    try:
+        with open(_cale_erori(iesire), encoding="utf-8") as f: return json.load(f)
+    except Exception:
+        return {}
+def _scrie_erori(iesire, d):
+    p = _cale_erori(iesire); os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".tmp", "w", encoding="utf-8") as f: json.dump(d, f, ensure_ascii=False)
+    os.replace(p + ".tmp", p)
+def inregistreaza_eroare(iesire, sku, rel, mesaj):
+    with _LOCK:
+        d = citeste_erori(iesire)
+        d[sku] = {"rel": rel, "mesaj": str(mesaj)[:300], "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M")}
+        _scrie_erori(iesire, d)
+def sterge_eroare(iesire, sku):
+    with _LOCK:
+        d = citeste_erori(iesire)
+        if sku in d: d.pop(sku); _scrie_erori(iesire, d)
 
 def restaureaza_gata(folder_poze=None):
     """Pune inapoi in folderul cu poze tot ce au mutat 2.2.2–2.2.3 in _GATA; unde pozele au fost inlocuite cu cele
@@ -1687,7 +1799,7 @@ def plan_surse(grupuri, surse_scanate):
 
 def grup_din_sursa(g, sursa, poze):
     """Grupul produsului cu pozele citite direct din sursa (nimic nu se copiaza in folderul cu poze)."""
-    g2 = dict(g); g2["poze"] = {i: p for i, p in enumerate(poze)}; g2["auto"] = True
+    g2 = dict(g); g2["poze_crm"] = dict(g.get("poze") or {}); g2["poze"] = {i: p for i, p in enumerate(poze)}; g2["auto"] = True
     g2["din_sursa"] = os.path.basename(os.path.normpath(sursa)); g2.pop("gol", None)
     return g2
 
@@ -1810,8 +1922,12 @@ def raport_inainte(grupuri, catalog, gresite=(), folder_poze=None, cu_poze=True,
                                                          f"codul arată {NUME_CATEGORII.get(cp, cp)}"))
             if stoc(r) == 0: R.append(("gri", "Stoc 0", sku, "stoc 0 în catalog – se procesează oricum"))
         poze = g["poze"]
-        if os.path.isdir(dest_final(iesire_raport, g["rel"], sku)) if iesire_raport else False:
-            R.append(("gri", "Refacere", sku, "are deja poze în PROCESAT, dar pozele originale sunt mai noi – se reface"))
+        if iesire_raport:
+            try:
+                st_, mot = motiv_produs(iesire_raport, g["rel"], sku, g.get("poze_crm", poze))
+                if mot: R.append(("gri", "De ce se procesează", sku, mot))
+            except Exception as ex:
+                print("Motiv", sku, ex)
         if plan and sku in plan:
             sursa, lst_ = plan[sku]
             R.append(("portocaliu", "Poze din sursă", sku, f"folderul principal are {len(poze)} {'poză' if len(poze) == 1 else 'poze'}; "
@@ -1837,7 +1953,9 @@ def raport_inainte(grupuri, catalog, gresite=(), folder_poze=None, cu_poze=True,
                 R.append(("portocaliu", "Poze lipsă", sku, "lipsește: " + ", ".join(f"{sku}.{k}.jpg" for k in lipsa)))
         if cu_poze:
             try:
-                for n_ in avertizari_poze(poze): R.append(("portocaliu", "Calitate poze", sku, n_))
+                for n_ in avertizari_poze(poze):
+                    if n_.startswith("Poze duplicate"): R.append(("gri", "Poze duplicate", sku, n_ + " – a doua poză se sare"))
+                    else: R.append(("portocaliu", "Calitate poze", sku, n_))
             except Exception:
                 pass
         (probleme if greu else ok).add(sku)
@@ -1962,8 +2080,8 @@ def poze_pentru_procesare(sku, cat_, grup):
     if talpa: pz[3] = talpa
     return pz, {"intreaga": 1, "nose": 0, "legaturi": 2, "talpa": 3 if talpa else 99}, True
 
-def avertizari_poze(poze):
-    """Poze neclare (miscate), prea intunecate sau duplicate."""
+def avertizari_poze(poze, dubluri=None):
+    """Poze neclare (miscate), prea intunecate sau duplicate. dubluri (lista): aici se pun caile pozelor in plus."""
     note = []; hashuri = []
     for k in sorted(poze):
         p = poze[k]; n = os.path.basename(p)
@@ -1981,7 +2099,9 @@ def avertizari_poze(poze):
             cm = np.asarray(ImageOps.exif_transpose(im).convert("RGB").resize((48, 48))).reshape(-1, 3).mean(0) \
                 if im.mode != "L" else np.array([g.mean()] * 3)
             for n2, h2, c2 in hashuri:     # aceeasi poza de doua ori: forma SI culorile aproape identice
-                if np.count_nonzero(hb != h2) <= 8 and np.abs(cm - c2).max() < 6: note.append(f"Poze duplicate: {n2} și {n}")
+                if np.count_nonzero(hb != h2) <= 8 and np.abs(cm - c2).max() < 6:
+                    note.append(f"Poze duplicate: {n2} și {n}")
+                    if dubluri is not None and p not in dubluri: dubluri.append(p)
             hashuri.append((n, hb, cm))
         except Exception as e:
             note.append(f"Nu pot citi poza {n}: {e}")
@@ -2006,6 +2126,9 @@ def verifica_cod_bare(sku, poze):
         try: gasite += coduri_bare(poze[k])
         except Exception: pass
         if gasite: break
+    # doar etichetele noastre (cod cu litere, ex. 25B1-24); codurile numerice ale producatorului / de la
+    # inchirieri (ex. 300004029156) nu spun nimic despre produs
+    gasite = [t for t in gasite if re.search(r"[A-Za-z]", t) and re.search(r"\d", t) and len(_norm_cod(t)) <= 16]
     if not gasite: return []
     s1, s2 = _norm_cod(sku), _norm_cod(cod_scurt(sku))
     for t in gasite:
@@ -2040,8 +2163,8 @@ def poze_straine(poze):
     for p in ks:
         altii = [q for q in ks if q != p]
         intre = [cv2.compareHist(am[a], am[b], cv2.HISTCMP_BHATTACHARYYA) for i, a in enumerate(altii) for b in altii[i + 1:]]
-        if d[p][0] > 0.55 and d[p][0] > max(intre) + 0.2:
-            note.append(f"Poza {os.path.basename(p)} pare de la alt produs (culori diferite de celelalte)")
+        if d[p][0] > 0.62 and d[p][0] > max(intre) + 0.25:
+            note.append(f"{INFO}Poza {os.path.basename(p)} pare de la alt produs (culori diferite de celelalte)")
     return note
 
 def proceseaza_produs(sku, grup, catalog, optiuni=None):
@@ -2060,7 +2183,11 @@ def proceseaza_produs(sku, grup, catalog, optiuni=None):
     info = {"text": text, "lungime": L}
     ctx_nou()
     if grup.get("din_sursa"): note.append(f"Poze din {grup['din_sursa']} (nu din folderul principal) – verifică că e același produs")
-    note += avertizari_poze(grup["poze"])
+    dub = []
+    note += [f"{INFO}{x} – a doua poză a fost sărită" if x.startswith("Poze duplicate") else x
+             for x in avertizari_poze(grup["poze"], dub)]
+    if dub and len(grup["poze"]) - len(dub) >= 1:                # aceeasi poza de doua ori: o folosesc o singura data
+        grup = dict(grup); grup["poze"] = {k: v for k, v in grup["poze"].items() if v not in dub}
     note += verifica_cod_bare(sku, grup["poze"])
     poze, roluri, crm = poze_pentru_procesare(sku, cat_, grup)
     if cat_ in ("clapari", "boots"):               # acelasi produs din mai multe parti: aceeasi lumina
@@ -2101,7 +2228,7 @@ def titluri_social(rezultat):
     sub = " · ".join(parti[1:]) if len(parti) > 1 else ""
     return (titlu or (parti[0] if parti else "")), sub
 
-def salveaza_produs(rezultat, folder, sku, surse=None):
+def salveaza_produs(rezultat, folder, sku, surse=None, crm=None):
     """Scrie pozele intr-un folder temporar si abia la final il pune in locul lui: daca programul sau curentul
     se opreste la mijloc, produsul ramane „nou” si se reia de la capat la pornirea urmatoare."""
     tmp = folder + ".tmp"
@@ -2109,22 +2236,16 @@ def salveaza_produs(rezultat, folder, sku, surse=None):
     cu, fara = rezultat["rez"]
     fis = _salveaza_lista(cu, tmp, sku)
     if CFG["set_fara_banda"]: _salveaza_lista(fara, os.path.join(tmp, "FARA_TEXT"), sku)
-    if CFG.get("set_google", True) and fara: _salveaza_lista(fara[:1], os.path.join(tmp, "GOOGLE"), sku)
     if CFG.get("set_webp", True):
         d = os.path.join(tmp, "WEBP"); os.makedirs(d, exist_ok=True); dim = int(CFG.get("dimensiune") or 1600)
         for i, im in enumerate(cu):
             w = im.resize((dim, round(im.height * dim / im.width)), Image.LANCZOS) if im.width != dim else im
+            os.makedirs(d, exist_ok=True)
             claritate_finala(w).convert("RGB").save(os.path.join(d, nume_poza(sku, i)[:-4] + ".webp"), "WEBP", quality=78, method=5)
-    if CFG.get("set_social", True):
-        t, st = titluri_social(rezultat)
-        for sub, (W, H) in (("INSTAGRAM", (1080, 1350)), ("TIKTOK", (1080, 1920))):
-            d = os.path.join(tmp, sub); os.makedirs(d, exist_ok=True)
-            for i, im in enumerate(fara):
-                salveaza_jpg(imagine_social(claritate_finala(im.resize((1080, 1080), Image.LANCZOS)), W, H, t, st),
-                             os.path.join(d, nume_poza(sku, i)), calitate=88, clar=False)
     meta = {"sku": sku, "categorie": rezultat["cat"], "note": rezultat["note"], "raport": rezultat.get("raport") or [],
             "text": rezultat.get("text"), "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"),
-            "fisiere": fis, "surse": list(surse or [])}
+            "fisiere": fis, "surse": list(surse or []), "crm": crm if crm is not None else semnatura(surse or []),
+            "versiune": VERSIUNE}
     with open(os.path.join(tmp, "_info.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False)
     if os.path.isdir(folder): shutil.rmtree(folder, ignore_errors=True)
@@ -2207,8 +2328,11 @@ def _aproba(iesire, rel, sku):
     _curata_goale(os.path.join(iesire, FOLDER_VERIFICARE))
     idx = citeste_index(iesire)
     idx[sku] = {"rel": rel, "sursa": "colaj", "fisiere": info.get("fisiere") or [], "categorie": info.get("categorie"),
-                "text": info.get("text"), "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), "predat": False}
-    scrie_index(iesire, idx)
+                "text": info.get("text"), "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), "predat": False,
+                # evidenta: din ce poze s-a facut produsul (verificarea finala si „ce e de procesat” se bazeaza pe ea)
+                "ts": time.time(), "crm": info.get("crm"), "surse": info.get("surse") or [], "versiune": info.get("versiune"),
+                "note": info.get("note") or []}
+    scrie_index(iesire, idx); sterge_eroare(iesire, sku)
     try: scrie_lista_zilei(iesire)
     except Exception as e: print("Lista site", e)
     return dest_final(iesire, rel, sku)
@@ -2228,7 +2352,288 @@ def trebuie_aprobat(rezultat):
     a = CFG.get("aprobare") or "avertizari"
     if a == "toate": return True
     if a == "niciuna": return False
-    return bool(rezultat.get("note"))
+    return any(not str(n).startswith(INFO) for n in (rezultat.get("note") or []))
+
+# ============================================================ VERIFICAREA FINALA (2.2.6)
+# Compara folderul cu poze (CRM, doar citit) cu PROCESAT, produs cu produs. Nimic nu se sterge:
+#   grav   -> produsul iese din PROCESAT si asteapta la „De aprobat” (sa nu ajunga gresit pe site)
+#   marunt -> ramane in PROCESAT, apare in raport si se reface singur la procesarea urmatoare
+#   info   -> doar in raport
+# Produsele din PROCESAT care nu mai exista in folderul cu poze (orfani) si fisierele straine -> _DE_STERS.
+FOLDER_DE_STERS = "_DE_STERS"
+SETURI_VECHI = ("GOOGLE", "INSTAGRAM", "TIKTOK")
+PRAG_VIZUAL = 0.40          # distanta de culori peste care pozele procesate „nu seamana” cu originalele
+
+def _loc_de_sters(iesire, *parti):
+    baza = os.path.join(iesire, FOLDER_DE_STERS, datetime.datetime.now().strftime("%Y-%m-%d"), *parti)
+    d, k = baza, 2
+    while os.path.exists(d): d = f"{baza} ({k})"; k += 1
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    return d
+
+def muta_de_sters(iesire, rel, sku):
+    """Toate pozele produsului din PROCESAT (toate seturile) -> _DE_STERS/<data>/<set>/... Nu se sterge nimic."""
+    n = 0
+    with _LOCK:
+        for sub in ("SITE", "FARA_TEXT", "WEBP") + SETURI_VECHI:
+            src = os.path.join(iesire, FOLDER_PROCESAT, sub, rel, sku)
+            if os.path.isdir(src):
+                shutil.move(src, _loc_de_sters(iesire, sub, rel, sku)); n += 1
+        idx = citeste_index(iesire)
+        if idx.get(sku, {}).get("rel", rel) == rel and sku in idx: idx.pop(sku); scrie_index(iesire, idx)
+    return n
+
+def muta_fisier_de_sters(iesire, cale):
+    rel = os.path.relpath(cale, os.path.join(iesire, FOLDER_PROCESAT))
+    with _LOCK: shutil.move(cale, _loc_de_sters(iesire, rel))
+
+def retrage_seturi_vechi(iesire):
+    """2.2.6 nu mai face GOOGLE, INSTAGRAM, TIKTOK: folderele vechi (cu ordinea veche a pozelor) -> _DE_STERS."""
+    n = 0
+    if not iesire: return 0
+    with _LOCK:
+        for sub in SETURI_VECHI:
+            src = os.path.join(iesire, FOLDER_PROCESAT, sub)
+            if os.path.isdir(src):
+                shutil.move(src, _loc_de_sters(iesire, sub)); n += 1
+    return n
+
+def retrage(iesire, rel, sku, motiv):
+    """Produs cu problema grava: iese din PROCESAT si asteapta la „De aprobat” (Aprobă = inapoi in PROCESAT)."""
+    with _LOCK:
+        dst = dest_verificare(iesire, rel, sku)
+        if os.path.isdir(dst): return False
+        e = citeste_index(iesire).get(sku) or {}
+        for sub, src in destinatii(iesire, rel, sku):
+            if not os.path.isdir(src): continue
+            d = os.path.join(dst, sub) if sub else dst; os.makedirs(d, exist_ok=True)
+            for f in os.listdir(src): shutil.move(os.path.join(src, f), os.path.join(d, f))
+            shutil.rmtree(src, ignore_errors=True)
+        os.makedirs(dst, exist_ok=True)
+        info = {"sku": sku, "categorie": e.get("categorie"), "text": e.get("text"), "fisiere": e.get("fisiere") or [],
+                "surse": e.get("surse") or [], "crm": e.get("crm"), "versiune": e.get("versiune"),
+                "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"), "raport": [],
+                "note": [f"Verificarea finală: {motiv}"] + [n for n in (e.get("note") or []) if not str(n).startswith("Verificarea finală")]}
+        with open(os.path.join(dst, "_info.json"), "w", encoding="utf-8") as f: json.dump(info, f, ensure_ascii=False)
+        idx = citeste_index(iesire)
+        if sku in idx: idx.pop(sku); scrie_index(iesire, idx)
+    return True
+
+# ---------------- blocare: Mac-ul si PC-ul nu proceseaza deodata aceleasi foldere
+def _cale_blocare(iesire): return os.path.join(iesire, FOLDER_PROCESAT, ".skifoto_lucru.json")
+def blocheaza(iesire):
+    """(True, None) daca se poate procesa; (False, cine) daca alt calculator proceseaza acum (semn de viata < 15 min)."""
+    import socket
+    p = _cale_blocare(iesire); eu = socket.gethostname()
+    try:
+        with open(p, encoding="utf-8") as f: d = json.load(f)
+        if d.get("host") != eu and time.time() - float(d.get("ts") or 0) < 900: return False, d
+    except Exception:
+        pass
+    improspateaza_blocare(iesire); return True, None
+def improspateaza_blocare(iesire):
+    import socket
+    try:
+        p = _cale_blocare(iesire); os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"host": socket.gethostname(), "pid": os.getpid(), "ts": time.time(),
+                       "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M")}, f)
+    except Exception as e:
+        print("Blocare", e)
+def elibereaza(iesire):
+    import socket
+    try:
+        p = _cale_blocare(iesire)
+        with open(p, encoding="utf-8") as f: d = json.load(f)
+        if d.get("host") == socket.gethostname(): os.remove(p)
+    except Exception:
+        pass
+
+# ---------------- verificarea
+def _amprenta_viz(path):
+    """Amprenta de culori tolerantă (pentru verificarea vizuala): nuanta x saturatie x luminozitate, netezita,
+    ca stilul de culori (mai viu / mai luminos) sa nu para „alt produs”."""
+    im = Image.open(path); im.draft("RGB", (400, 400)); im = ImageOps.exif_transpose(im).convert("RGB"); im.thumbnail((240, 240))
+    hsv = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2HSV)
+    mk = (~((hsv[..., 2] > 228) & (hsv[..., 1] < 25))).astype(np.uint8)
+    if mk.sum() < 0.03 * mk.size: return None
+    h = cv2.calcHist([hsv], [0, 1, 2], mk, [18, 3, 3], [0, 180, 0, 256, 0, 256]).astype(np.float32)
+    h = h / max(h.sum(), 1)
+    h = 0.5 * h + 0.25 * np.roll(h, 1, 0) + 0.25 * np.roll(h, -1, 0)          # nuante vecine (circular)
+    h = 0.6 * h + 0.2 * np.roll(h, 1, 1) + 0.2 * np.roll(h, -1, 1)              # saturatie apropiata
+    h = 0.6 * h + 0.2 * np.roll(h, 1, 2) + 0.2 * np.roll(h, -1, 2)              # luminozitate apropiata
+    return (h / max(h.sum(), 1e-9)).flatten()
+
+def _dhash(path):
+    im = Image.open(path); im.draft("L", (300, 300)); g = np.asarray(im.convert("L").resize((9, 8), Image.LANCZOS), np.int16)
+    return int("".join("1" if b else "0" for b in (g[:, 1:] > g[:, :-1]).flatten()), 2)
+
+def _numere(t):
+    return [float(x.replace(",", ".")) for x in re.findall(r"\d+(?:[.,]\d+)?", t or "")]
+
+def verificare_finala(iesire, grupuri, catalog=None, aplica=True, progres=None):
+    """Verifica toate produsele. Intoarce {"rezumat", "randuri": [dict(nivel, tip, sku, rel, mesaj, actiune)]}."""
+    R = []
+    def rand(niv, tip, sku, rel, msg, act=""): R.append(dict(nivel=niv, tip=tip, sku=sku, rel=rel, mesaj=msg, actiune=act))
+    idx = dict(citeste_index(iesire)); erori = citeste_erori(iesire)
+    site = os.path.join(iesire, FOLDER_SITE); ft_b = os.path.join(iesire, FOLDER_SITE_FT); wp_b = os.path.join(iesire, FOLDER_WEBP)
+    vizual = CFG.get("verificare_vizuala", True); webp = CFG.get("set_webp", True)
+    grave, refacut, orfani, straine = {}, {}, [], []
+    # 1) ce e in PROCESAT/SITE
+    in_site = {}
+    if os.path.isdir(site):
+        for d, subs, fis in os.walk(site):
+            if os.path.basename(d).endswith(".tmp"): continue
+            if any(f.lower().endswith((".jpg", ".jpeg", ".png")) for f in fis) and d != site:
+                rel = os.path.relpath(os.path.dirname(d), site); in_site[(("" if rel == "." else rel), os.path.basename(d))] = d
+    for (rel, sku), d in sorted(in_site.items(), key=lambda x: cheie_sku(x[0][1])):
+        g = grupuri.get(sku)
+        if g is None:
+            orfani.append((rel, sku)); rand("info", "Orfan", sku, rel, "e în PROCESAT, dar nu mai există în folderul cu poze",
+                                            "mutat în _DE_STERS" if aplica else "de mutat în _DE_STERS")
+        elif g["rel"] != rel:
+            orfani.append((rel, sku)); rand("info", "Mutat", sku, rel, f"în folderul cu poze e acum în „{g['rel'] or '(rădăcină)'}”",
+                                            "pozele vechi mutate în _DE_STERS; se procesează la locul nou")
+    # 2) fiecare produs din folderul cu poze
+    hashuri = {}; lista = sorted(grupuri, key=cheie_sku)
+    for i, sku in enumerate(lista):
+        if progres: progres(i + 1, len(lista), sku)
+        g = grupuri[sku]; rel = g["rel"]; poze = g.get("poze") or {}
+        for fo in sorted(g.get("foldere") or ()):
+            nm = os.path.basename(fo)
+            if nm != sku and nm.strip().upper() == sku:
+                rand("info", "Nume folder", sku, rel, f"folderul se numește „{nm}” (spații sau litere mici) – folosesc codul {sku}")
+        if len(g.get("foldere") or ()) > 1:
+            rand("info", "Cod dublat", sku, rel, "același cod în mai multe foldere: " + " · ".join(sorted(os.path.basename(os.path.dirname(f)) for f in g["foldere"])))
+        d = dest_final(iesire, rel, sku)
+        if (rel, sku) not in in_site:
+            if os.path.isdir(dest_verificare(iesire, rel, sku)): rand("info", "De aprobat", sku, rel, "așteaptă la „De aprobat”")
+            elif sku in erori: rand("marunt", "Eroare", sku, rel, f"a avut eroare: {erori[sku].get('mesaj', '')}", "se reia la procesarea următoare")
+            elif not poze: rand("info", "Folder gol", sku, rel, "folderul nu are poze")
+            else: rand("marunt", "Neprocesat", sku, rel, "nu are încă poze în PROCESAT", "se procesează la procesarea următoare")
+            continue
+        e = idx.get(sku) or {}; colaj = e.get("sursa") == "colaj"
+        if not colaj and e:                       # bete, casti…: pozele originale copiate neschimbate
+            continue
+        fis = sorted(f for f in os.listdir(d) if f.lower().endswith((".jpg", ".jpeg", ".png")))
+        bune = sorted((f for f in fis if re.fullmatch(re.escape(sku) + r"-\d+\.jpg", f, re.I)),
+                      key=lambda f: int(re.search(r"-(\d+)\.jpg$", f, re.I).group(1)))
+        for f in fis:
+            if f not in bune and colaj:
+                straine.append(os.path.join(d, f))
+                rand("marunt", "Fișier străin", sku, rel, f"{f} nu e o poză a produsului (alt nume)", "mutat în _DE_STERS" if aplica else "")
+        nr = [int(re.search(r"-(\d+)\.jpg$", f, re.I).group(1)) for f in bune]
+        if nr != list(range(1, len(nr) + 1)):
+            refacut[sku] = "pozele nu sunt numerotate în ordine (lipsește un număr)"
+        if e.get("fisiere") and sorted(e["fisiere"]) != sorted(bune) and e.get("sursa") == "colaj":
+            refacut[sku] = f"în SITE sunt {len(bune)} poze, la procesare au fost {len(e['fisiere'])}"
+        if colaj or not e:
+            fd = os.path.join(ft_b, rel, sku); wd = os.path.join(wp_b, rel, sku)
+            nft = len([f for f in os.listdir(fd) if f.lower().endswith(".jpg")]) if os.path.isdir(fd) else 0
+            if CFG.get("set_fara_banda", True) and nft != len(bune):
+                refacut[sku] = f"FARA_TEXT are {nft} poze, SITE are {len(bune)}"
+            if webp:
+                nw = len([f for f in os.listdir(wd) if f.lower().endswith(".webp")]) if os.path.isdir(wd) else 0
+                if nw != len(bune) and sku not in refacut: refacut[sku] = f"WEBP are {nw} poze, SITE are {len(bune)}"
+        else:
+            fd = None
+        for f in bune + ([os.path.join(fd, x) for x in os.listdir(fd)] if fd and os.path.isdir(fd) else []):
+            pth = f if os.path.isabs(f) else os.path.join(d, f)
+            try:
+                if os.path.getsize(pth) < 1024: raise ValueError("fișier gol")
+                with Image.open(pth) as im: im.verify()
+            except Exception as ex:
+                grave[sku] = f"poză stricată: {os.path.basename(pth)} ({ex})"; break
+        cat_ = e.get("categorie") or categorie(sku)
+        if e.get("text") and cat_ in ("clapari", "boots", "schiuri", "placi"):
+            v = marime_din_cod(sku, cat_); nums = _numere(e["text"])
+            if v and nums and not any(abs(x - v) < 0.01 for x in nums) and sku not in grave:
+                grave[sku] = f"pe burtieră scrie „{e['text']}”, dar codul arată mărimea {f'{v:g}'.replace('.', ',')}"
+        if e.get("crm") is not None and e.get("sursa") == "colaj" and e["crm"] != semnatura(poze) and poze:
+            rand("marunt", "Poze schimbate", sku, rel, "pozele originale s-au schimbat după procesare", "se reface la procesarea următoare")
+        prima = os.path.join(fd, bune[0]) if fd and bune and os.path.exists(os.path.join(fd or "", bune[0])) else (os.path.join(d, bune[0]) if bune else None)
+        if prima and (colaj or not e):
+            try: hashuri.setdefault(_dhash(prima), []).append((sku, rel))
+            except Exception: pass
+            if vizual and sku not in grave:
+                orig = [p for p in (e.get("surse") or []) if os.path.exists(p)] or list(poze.values())
+                try:
+                    ap = _amprenta_viz(prima); ao = [x for x in (_amprenta_viz(p) for p in orig[:4]) if x is not None]
+                    if ap is not None and ao:
+                        dist = min(cv2.compareHist(ap, x, cv2.HISTCMP_BHATTACHARYYA) for x in ao)
+                        if dist > PRAG_VIZUAL:
+                            grave[sku] = f"pozele procesate nu seamănă cu pozele originale (culori diferite, {dist:.2f}) – poate sunt de la alt produs"
+                except Exception as ex:
+                    print("Vizual", sku, ex)
+    # 3) aceleasi poze la produse diferite
+    for h, lst in hashuri.items():
+        coduri = {cod_scurt(s_) for s_, _ in lst}
+        if len(coduri) > 1:
+            for s_, r_ in lst:
+                if s_ not in grave:
+                    grave[s_] = "aceleași poze ca la " + ", ".join(sorted(x for x, _ in lst if x != s_))
+    # 4) catalogul
+    if catalog:
+        try:
+            for x in produse_fara_poze(catalog, grupuri)[:500]:
+                cod = x[0] if isinstance(x, (list, tuple)) else (x.get("sku") if isinstance(x, dict) else str(x))
+                rand("info", "Fără poze", cod, "", "e în catalog (cu stoc), dar nu are folder cu poze")
+        except Exception as ex:
+            print("Catalog", ex)
+    # 5) actiunile
+    for sku, msg in grave.items():
+        g = grupuri[sku]; ok = aplica and retrage(iesire, g["rel"], sku, msg)
+        rand("grav", "Problemă gravă", sku, g["rel"], msg, "mutat la „De aprobat”" if ok else "")
+    for sku, msg in refacut.items():
+        if sku in grave: continue
+        rand("marunt", "Incomplet", sku, grupuri[sku]["rel"], msg, "se reface la procesarea următoare")
+    if aplica:
+        for rel, sku in orfani:
+            try: muta_de_sters(iesire, rel, sku)
+            except Exception as ex: print("Orfan", sku, ex)
+        for p in straine:
+            try:
+                if os.path.exists(p): muta_fisier_de_sters(iesire, p)
+            except Exception as ex: print("Strain", p, ex)
+        if refacut:
+            with _LOCK:
+                idx = citeste_index(iesire)
+                for sku, msg in refacut.items():
+                    if sku in idx and sku not in grave: idx[sku]["de_refacut"] = msg
+                scrie_index(iesire, idx)
+    ordine = {"grav": 0, "marunt": 1, "info": 2}
+    R.sort(key=lambda x: (ordine[x["nivel"]], x["tip"], cheie_sku(x["sku"]) if x["sku"] else ("",)))
+    cu_prob = {x["sku"] for x in R if x["nivel"] in ("grav", "marunt")}
+    rez = {"grav": len({x["sku"] for x in R if x["nivel"] == "grav"}), "marunt": len({x["sku"] for x in R if x["nivel"] == "marunt"}),
+           "orfani": len(orfani), "straine": len(straine), "produse": len(grupuri),
+           "ok": len([s_ for s_ in grupuri if (grupuri[s_]["rel"], s_) in in_site and s_ not in cu_prob])}
+    return {"rezumat": rez, "randuri": R, "data": datetime.datetime.now().strftime("%d.%m.%Y %H:%M")}
+
+def scrie_verificare_excel(verif, cale):
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Verificare finală"
+    ws.append(["Nivel", "Tip", "Cod", "Folder", "Ce am găsit", "Ce s-a făcut"])
+    cul = {"grav": "FFCDD2", "marunt": "FFE0B2", "info": "ECEFF1"}
+    num = {"grav": "Grav", "marunt": "Mărunt", "info": "Informativ"}
+    for c in ws[1]: c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1A237E")
+    for x in verif["randuri"]:
+        ws.append([num[x["nivel"]], x["tip"], x["sku"], x["rel"], x["mesaj"], x["actiune"]])
+        for c in ws[ws.max_row]: c.fill = PatternFill("solid", fgColor=cul[x["nivel"]])
+    for col, w in zip("ABCDEF", (12, 18, 16, 28, 90, 40)): ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"; os.makedirs(os.path.dirname(cale), exist_ok=True); wb.save(cale)
+    return cale
+
+def html_verificare(verif):
+    r = verif["rezumat"]
+    rows = "".join(f'<tr><td style="color:{ {"grav": "#c62828", "marunt": "#ef6c00", "info": "#607d8b"}[x["nivel"]] };font-weight:bold">'
+                   f'{ {"grav": "GRAV", "marunt": "mărunt", "info": "info"}[x["nivel"]] }</td><td>{html.escape(x["tip"])}</td>'
+                   f'<td><b>{html.escape(x["sku"])}</b><br><small>{html.escape(x["rel"])}</small></td><td>{html.escape(x["mesaj"])}</td>'
+                   f'<td>{html.escape(x["actiune"])}</td></tr>' for x in verif["randuri"][:1500])
+    return (f'<h2>Verificarea finală — {verif["data"]}</h2><p>🟢 <b>{r["ok"]}</b> produse în regulă · 🔴 <b>{r["grav"]}</b> cu probleme grave '
+            f'(mutate la „De aprobat”) · 🟡 <b>{r["marunt"]}</b> cu probleme mărunte (se refac singure data viitoare) · '
+            f'{r["orfani"]} orfani și {r["straine"]} fișiere străine mutate în _DE_STERS.</p>'
+            f'<table><tr><th>Nivel</th><th>Tip</th><th>Cod</th><th>Ce am găsit</th><th>Ce s-a făcut</th></tr>{rows}</table>')
 
 # ---------------- lista pentru site
 def produse_pentru_site(iesire):
@@ -2331,36 +2736,111 @@ def marcheaza_predat(iesire):
     return cale, len(lst)
 
 def _curata_goale(baza):
+    """Sterge folderele goale. NU atinge folderele .tmp: acolo alt produs tocmai isi scrie pozele
+    (procesare in paralel + aprobare automata stergeau subfolderele abia create -> „No such file … .tmp”)."""
     for d, _, _ in sorted(os.walk(baza), key=lambda x: -len(x[0])):
+        if any(p.endswith(".tmp") for p in os.path.relpath(d, baza).split(os.sep)): continue
         try:
             if not os.listdir(d): os.rmdir(d)
         except OSError:
             pass
 
-def scrie_raport(rezultate, iesire):
+def _are_atentionari(r):
+    return any(not str(n).startswith(INFO) for n in (r.get("note") or []))
+
+def _durata(sec):
+    sec = int(sec or 0)
+    return f"{sec // 3600} h {sec % 3600 // 60:02d} min" if sec >= 3600 else (f"{sec // 60} min {sec % 60:02d} s" if sec >= 60 else f"{sec} s")
+
+def scrie_raport(rezultate, iesire, verif=None, durata=None):
+    """Raportul procesarii (HTML). verif: rezultatul verificarii finale (sectiune separata)."""
     acum = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M")
     p = os.path.join(iesire, f"RAPORT_{acum}.html")
     rows = []
     for r in rezultate:
-        stare = "OK" if r["ok"] and not r["note"] else ("DE VERIFICAT" if r["ok"] else "EROARE")
+        stare = "OK" if r["ok"] and not _are_atentionari(r) else ("DE VERIFICAT" if r["ok"] else "EROARE")
         culoare = {"OK": "#2e7d32", "DE VERIFICAT": "#ef6c00", "EROARE": "#c62828"}[stare]
         baza = os.path.relpath(r["folder"], iesire).replace(os.sep, "/") if r.get("folder") and os.path.isdir(r["folder"]) else ""
         thumbs = "".join(f'<img src="{html.escape(baza)}/{html.escape(f)}" loading="lazy">' for f in r["fisiere"])
-        note = "<br>".join(html.escape(n) for n in r["note"])
+        note = "<br>".join(f'<span style="color:#78909c">{html.escape(n)}</span>' if str(n).startswith(INFO) else html.escape(n)
+                           for n in r["note"])
         if r.get("raport"):
             note += ("<br>" if note else "") + "<br>".join(f'<span style="color:#78909c">ℹ {html.escape(n)}</span>' for n in r["raport"])
         rows.append(f'<tr><td><b>{html.escape(r["sku"])}</b><br>{html.escape(NUME_CATEGORII.get(r["cat"], "-"))}<br><small>{html.escape(r.get("rel") or "")}</small></td>'
-                    f'<td style="color:{culoare};font-weight:bold">{stare}</td><td>{note}</td><td class="t">{thumbs}</td></tr>')
-    n_ok = sum(1 for r in rezultate if r["ok"] and not r["note"])
+                    f'<td style="color:{culoare};font-weight:bold">{stare}<br><small style="color:#607d8b;font-weight:normal">'
+                    f'{_durata(r.get("secunde"))}</small></td><td>{note}</td><td class="t">{thumbs}</td></tr>')
+    n_ok = sum(1 for r in rezultate if r["ok"] and not _are_atentionari(r))
+    n_err = sum(1 for r in rezultate if not r["ok"])
+    med = (sum(r.get("secunde") or 0 for r in rezultate) / len(rezultate)) if rezultate else 0
+    timp = (f"<p>Durata totală: <b>{_durata(durata)}</b> · în medie <b>{_durata(med)}</b> pe produs.</p>" if durata else "")
+    sect = html_verificare(verif) if verif else ""
     doc = f"""<!DOCTYPE html><html lang="ro"><head><meta charset="utf-8"><title>Raport SkiFoto {acum}</title>
-<style>body{{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#0D47A1}}h1{{background:linear-gradient(90deg,#1A237E,#1565C0);color:#fff;padding:12px 16px;border-radius:8px}}
+<style>body{{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#0D47A1}}h1,h2{{background:linear-gradient(90deg,#1A237E,#1565C0);color:#fff;padding:12px 16px;border-radius:8px}}
 table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #BBDEFB;padding:8px;vertical-align:top;text-align:left}}
 tr:nth-child(even){{background:#E3F2FD}}.t img{{height:110px;margin:2px;border:1px solid #ccc}}</style></head><body>
-<h1>Raport SkiFoto — {acum}</h1><p>{len(rezultate)} produse procesate: {n_ok} OK, {len(rezultate)-n_ok} de verificat sau cu erori.</p>
-<table><tr><th>SKU</th><th>Stare</th><th>Observații</th><th>Poze generate</th></tr>{''.join(rows)}</table></body></html>"""
+<h1>Raport SkiFoto {VERSIUNE} — {acum}</h1><p>{len(rezultate)} produse procesate: <b>{n_ok}</b> OK, <b>{len(rezultate) - n_ok - n_err}</b> de verificat, <b>{n_err}</b> cu erori.</p>{timp}
+{sect}
+<table><tr><th>SKU</th><th>Stare · timp</th><th>Observații</th><th>Poze generate</th></tr>{''.join(rows)}</table></body></html>"""
     os.makedirs(iesire, exist_ok=True)
     with open(p, "w", encoding="utf-8") as f: f.write(doc)
     return p
+
+# ============================================================ TEST COMPLET (GitHub, inainte de fiecare versiune)
+def test_complet(baza=None):
+    """Proceseaza 4 produse de test (schi, clapari, boots, placa) desenate de program, de la folderul cu poze
+    pana la verificarea finala. Daca ceva nu merge, ridica AssertionError: versiunea nu se publica."""
+    import tempfile
+    baza = baza or tempfile.mkdtemp(prefix="skifoto_test_")
+    poze = os.path.join(baza, "POZE"); os.makedirs(poze, exist_ok=True)
+    vechi = dict(CFG); linii = []
+    try:
+        CFG.update(folder_poze=poze, folder_rezultate=baza, surse_poze=[], aprobare="niciuna", folder_catalog="",
+                   reia_de_la=0, set_webp=True, set_fara_banda=True, culori_mod="automat")
+        def poza(cale, desen, fundal=(244, 244, 242), mar=(1500, 2000)):
+            im = Image.new("RGB", mar, fundal); d = ImageDraw.Draw(im); desen(d, *mar); im.save(cale, quality=92)
+        def schi(d, W, H):
+            for x in (W * .3, W * .55):
+                d.rounded_rectangle((x, H * .05, x + W * .14, H * .95), radius=60, fill=(200, 30, 40))
+                d.rectangle((x + W * .03, H * .45, x + W * .11, H * .58), fill=(30, 30, 30))
+        def clapar(d, W, H, c=(30, 70, 190)):
+            d.polygon([(W * .25, H * .15), (W * .6, H * .1), (W * .65, H * .65), (W * .85, H * .78), (W * .85, H * .9),
+                       (W * .15, H * .9), (W * .2, H * .6)], fill=c)
+            d.rectangle((W * .3, H * .3, W * .55, H * .34), fill=(200, 200, 200))
+        def pereche(d, W, H, c=(30, 70, 190)):
+            for x in (W * .18, W * .52): d.rounded_rectangle((x, H * .15, x + W * .3, H * .9), radius=50, fill=c)
+        def placa(d, W, H):
+            d.rounded_rectangle((W * .35, H * .04, W * .65, H * .96), radius=200, fill=(240, 190, 40))
+            for y in (H * .3, H * .62): d.rectangle((W * .38, y, W * .62, y + H * .08), fill=(25, 25, 25))
+        prod = {"26SA1-160": [schi, schi], "26CA1-27": [clapar, pereche, pereche],
+                "26BA1-27": [lambda d, W, H: clapar(d, W, H, (150, 40, 40)), lambda d, W, H: pereche(d, W, H, (150, 40, 40)),
+                             lambda d, W, H: pereche(d, W, H, (150, 40, 40))],
+                "26WA1-150": [placa, placa, placa, placa]}
+        for sku, desene in prod.items():
+            os.makedirs(os.path.join(poze, sku), exist_ok=True)
+            for i, f in enumerate(desene, 1): poza(os.path.join(poze, sku, f"{sku}-{i}.jpg"), f)
+        grupuri, _ = gaseste_poze(poze, baza)
+        assert sorted(grupuri) == sorted(prod), f"scanarea a gasit {sorted(grupuri)}"
+        for sku in sorted(grupuri):
+            g = grupuri[sku]
+            assert motiv_produs(baza, g["rel"], sku, g["poze"])[0] == "nou", f"{sku}: ar trebui sa fie nou"
+            r = proceseaza_produs(sku, g, {}, None)
+            assert r["ok"], f"{sku}: procesarea a esuat: {r['note']}"
+            fis = salveaza_produs(r, dest_verificare(baza, g["rel"], sku), sku, [g["poze"][k] for k in sorted(g["poze"])],
+                                  semnatura(g["poze"]))
+            aproba(baza, g["rel"], sku)
+            assert fis == [nume_poza(sku, i) for i in range(len(fis))], f"{sku}: nume gresite {fis}"
+            assert motiv_produs(baza, g["rel"], sku, g["poze"])[0] == "procesat", f"{sku}: nu apare ca procesat"
+            for sub in (FOLDER_SITE, FOLDER_SITE_FT, FOLDER_WEBP):
+                n = len(os.listdir(os.path.join(baza, sub, g["rel"], sku)))
+                assert n == len(fis), f"{sku}: {sub} are {n} poze, trebuiau {len(fis)}"
+            linii.append(f"{sku}: {len(fis)} poze, {categorie(sku)}")
+        v = verificare_finala(baza, grupuri, {}, aplica=True)
+        assert v["rezumat"]["grav"] == 0 and v["rezumat"]["marunt"] == 0, f"verificarea finala: {v['randuri']}"
+        linii.append(f"verificare finala: {v['rezumat']}")
+        return linii
+    finally:
+        CFG.clear(); CFG.update(vechi)
+        if baza and "skifoto_test_" in baza: shutil.rmtree(baza, ignore_errors=True)
 
 # ============================================================ LINIA DE COMANDA (teste)
 def main():

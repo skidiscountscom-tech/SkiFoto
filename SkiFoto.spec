@@ -45,4 +45,6 @@ if MAC:
                  info_plist={"CFBundleName": "SkiFoto", "CFBundleDisplayName": "SkiFoto",
                              "CFBundleShortVersionString": ver, "CFBundleVersion": ver,
                              "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
-                             "NSRequiresAquaSystemAppearance": True})
+                             "NSRequiresAquaSystemAppearance": True,
+                             # macOS nu franeaza programul cand e ascuns sau cu ecranul stins (App Nap)
+                             "NSAppSleepDisabled": True, "LSAppNapIsDisabled": True})
